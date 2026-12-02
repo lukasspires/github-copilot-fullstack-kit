@@ -2,16 +2,18 @@
 extraction, risk-title normalization, manager schema validation, git
 status/diff formatting, and CLI-version header parsing.
 
-Deterministic; git/manager subprocess calls are injected fakes, never the
-real installed CLI.
+Deterministic; manager calls are faked and real Git calls use temporary directories.
 """
 
 from __future__ import annotations
 
 import hashlib
+import json
+import os
 import subprocess
 import tempfile
 import unittest
+from contextlib import contextmanager
 from pathlib import Path
 from unittest import mock
 
@@ -163,19 +165,24 @@ class ManagerSchemaTests(unittest.TestCase):
 
 
 class GitStatusDiffTests(unittest.TestCase):
+    def test_git_before_non_repository_is_error(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            with self.assertRaisesRegex(common.GitCommandFailed, r"git status .*exit 128"):
+                common.git_status_diff(tmp)
+
     def test_format_matches_kit_convention(self):
         calls = []
 
         def fake_runner(args, *, cwd, timeout):
             calls.append((tuple(args), cwd, timeout))
             if args[0] == "status":
-                return " M foo.py\n"
-            return " foo.py | 2 +-\n"
+                return " M café.py\0" if "-z" in args else " M café.py\r\n".encode("utf-8")
+            return " café.py | 2 +-\r\n".encode("utf-8")
 
         text = common.git_status_diff("/tmp/x", runner=fake_runner)
         self.assertEqual(
             text,
-            "# git status --short --untracked-files=all\n M foo.py\n\n# git diff --stat\n foo.py | 2 +-\n"
+            "# git status --short --untracked-files=all\n M café.py\n\n# git diff --stat\n café.py | 2 +-\n"
             "# untracked sha256\n",
         )
         self.assertEqual(calls[0][0], ("status", "--short", "--untracked-files=all"))
@@ -280,6 +287,142 @@ class GitSnapshotTests(unittest.TestCase):
         first, _ = self._runner(diff="diff --git a/a.py\n+x\n")
         second, _ = self._runner(diff="diff --git a/a.py\n+y\n")
         self.assertNotEqual(self._snapshot(first), self._snapshot(second))
+
+    def test_snapshot_hashes_non_utf8_diff_bytes(self):
+        diff = b"diff --git a/file b/file\n+linha: \xe7\r\n"
+
+        def run(args, **kwargs):
+            output = diff if args[1] == "diff" else b" M file\0"
+            if kwargs.get("text"):
+                output = output.decode("utf-8")
+            return subprocess.CompletedProcess(args, 0, stdout=output, stderr=b"")
+
+        with mock.patch.object(common.subprocess, "run", side_effect=run):
+            snapshot = common.git_snapshot("/repo")
+        self.assertEqual(
+            snapshot,
+            "# git status --porcelain=v1 -z --untracked-files=all\n M file\n"
+            f"# git diff HEAD --binary sha256\n{hashlib.sha256(diff).hexdigest()}\n"
+            "# untracked sha256\n",
+        )
+
+    @unittest.skipUnless(os.name == "posix", "POSIX byte filenames")
+    def test_non_utf8_paths_are_hashed_and_round_trip_in_both_snapshots(self):
+        files = {b"\xff.txt": b"raw name", br"\udcff.txt": b"literal escape"}
+        status_z = b"R  renamed\0?? old\xfe\0 M tracked\xfe.txt\0?? \xff.txt\0?? \\udcff.txt\0"
+        status_short = b'R  "?? old\xfe" -> renamed\n M tracked\xfe.txt\n?? \xff.txt\n?? "\\\\udcff.txt"\n'
+        diff_stat = b" tracked\xfe.txt | 1 +\n 1 file changed, 1 insertion(+)\n"
+        diff_binary = (
+            b"diff --git a/?? old\xfe b/renamed\nsimilarity index 100%\nrename from ?? old\xfe\nrename to renamed\n"
+            b"diff --git a/tracked\xfe.txt b/tracked\xfe.txt\nindex e69de29..2e09960 100644\n"
+            b"--- a/tracked\xfe.txt\n+++ b/tracked\xfe.txt\n@@ -0,0 +1 @@\n+modified\n"
+        )
+        output_by_command = {
+            ("status", "--porcelain=v1", "-z", "--untracked-files=all"): status_z,
+            ("status", "--short", "--untracked-files=all"): status_short,
+            ("diff", "--stat"): diff_stat,
+            ("diff", "HEAD", "--binary"): diff_binary,
+        }
+
+        def fake_runner(args, *, cwd, timeout):
+            return output_by_command[tuple(args)]
+
+        with tempfile.TemporaryDirectory() as tmp:
+            for name, content in files.items():
+                (Path(tmp) / os.fsdecode(name)).write_bytes(content)
+            artifact = Path(tmp) / "snapshot.txt"
+            for capture in (common.git_status_diff, common.git_snapshot):
+                with self.subTest(capture=capture.__name__):
+                    snapshot = capture(tmp, runner=fake_runner)
+                    artifact.write_text(snapshot, encoding="utf-8")
+                    body, hashes = artifact.read_text(encoding="utf-8").split("# untracked sha256\n")
+                    rows = (line.split("  ", 1) for line in hashes.splitlines())
+                    self.assertEqual(
+                        {json.loads(path).encode("utf-8", "surrogateescape"): digest for digest, path in rows},
+                        {name: hashlib.sha256(content).hexdigest() for name, content in files.items()},
+                    )
+                    if capture is common.git_snapshot:
+                        self.assertIn(r'?? "\udcff.txt"' + "\n", snapshot)
+                        self.assertIn(r'?? "\\udcff.txt"' + "\n", snapshot)
+                        self.assertIn(r'"?? old\udcfe"' + "\n", snapshot)
+                    else:
+                        for heading, original in (
+                            ("git status --short --untracked-files=all", status_short),
+                            ("git diff --stat", diff_stat),
+                        ):
+                            section = body.split(f"# {heading}\n", 1)[1]
+                            marker, payload, _ = section.split("\n", 2)
+                            self.assertIn("JSON string", marker)
+                            self.assertEqual(json.loads(payload).encode("utf-8", "surrogateescape"), original)
+
+    def test_non_utf8_git_metadata_remains_a_typed_failure(self):
+        for capture, invalid_arg in (
+            (common.git_snapshot, "-z"),
+            (common.git_current_branch, "--abbrev-ref"),
+        ):
+            def fake_runner(args, **kwargs):
+                return b"\xff  name\0" if invalid_arg in args else b""
+
+            with self.subTest(capture=capture.__name__):
+                with self.assertRaisesRegex(common.GitCommandFailed, "invalid UTF-8"):
+                    capture("/repo", runner=fake_runner)
+
+    def test_git_timeout_and_os_errors_are_typed_without_subprocess_details(self):
+        for error, reason in (
+            (subprocess.TimeoutExpired(["git"], 15, output="private output"), "timed out"),
+            (FileNotFoundError(2, "private output"), "errno 2"),
+        ):
+            with self.subTest(error=type(error)), mock.patch.object(common.subprocess, "run", side_effect=error):
+                with self.assertRaisesRegex(common.GitCommandFailed, reason) as raised:
+                    common.git_snapshot("/repo")
+                self.assertNotIn("private output", str(raised.exception))
+
+    def test_untracked_disappears_without_false_clean_snapshot(self):
+        runner, _ = self._runner(status="?? gone.txt\0")
+        with tempfile.TemporaryDirectory() as tmp:
+            with self.assertRaisesRegex(common.GitCommandFailed, "untracked.*errno 2"):
+                common.git_snapshot(tmp, runner=runner)
+
+    def test_untracked_unlinked_after_open_is_refused(self):
+        runner, _ = self._runner(status="?? gone.txt\0")
+        real_open = Path.open
+
+        @contextmanager
+        def open_then_unlink(path, *args, **kwargs):
+            with real_open(path, *args, **kwargs) as stream:
+                path.unlink()
+                yield stream
+
+        with tempfile.TemporaryDirectory() as tmp:
+            (Path(tmp) / "gone.txt").write_bytes(b"gone")
+            with mock.patch.object(Path, "open", open_then_unlink):
+                with self.assertRaisesRegex(common.GitCommandFailed, "untracked.*errno 2"):
+                    common.git_snapshot(tmp, runner=runner)
+
+    def test_large_untracked_file_is_hashed_in_blocks(self):
+        content = b"example\x00\xff" * (1024 * 1024)
+        digest = hashlib.sha256(content).hexdigest()
+        runner, _ = self._runner(status="?? large.txt\0")
+        real_open = Path.open
+        reads = []
+
+        @contextmanager
+        def bounded_open(path, *args, **kwargs):
+            with real_open(path, *args, **kwargs) as stream:
+                def read(size=-1):
+                    self.assertGreater(size, 0)
+                    self.assertLess(size, len(content))
+                    reads.append(size)
+                    return stream.read(size)
+
+                yield mock.Mock(read=read)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            (Path(tmp) / "large.txt").write_bytes(content)
+            with mock.patch.object(Path, "open", bounded_open):
+                snapshot = common.git_snapshot(tmp, runner=runner)
+        self.assertIn(f"{digest}  large.txt\n", snapshot)
+        self.assertGreater(len(reads), 1)
 
     def test_untracked_content_change_is_foreign(self):
         runner, _ = self._runner()

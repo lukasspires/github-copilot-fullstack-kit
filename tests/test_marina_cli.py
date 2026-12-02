@@ -19,7 +19,7 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-from scripts import state
+from scripts import locks, state
 from scripts.marina import cli, runner
 from scripts.marina import envelope as env_mod
 
@@ -100,6 +100,127 @@ class ApproveCliTests(unittest.TestCase):
             ["hook", "require-receipt", "--receipt", "/r", "--handoff", "/h"], '{"stop_hook_active": true}'
         )
         self.assertEqual(code, 0)
+
+
+class ConfinementCliTests(unittest.TestCase):
+    """Plan stage 3: every `<project> <task>` subcommand resolves the canonical task before any I/O.
+
+    Writes that the old code would follow are stubbed (`update_state`,
+    `runner.run`, `accept_node`, `spawn`) or point into a missing directory, so
+    nothing outside the temporary task can be written even without the check.
+    """
+
+    def _main(self, argv: list[str], stdin_text: str = "", **kwargs) -> tuple[int, str, str]:
+        out, err = io.StringIO(), io.StringIO()
+        code = cli.main(argv, stdin=io.StringIO(stdin_text), stdout=out, stderr=err, isatty=lambda: True, **kwargs)
+        return code, out.getvalue(), err.getvalue()
+
+    def _symlinked_task(self, tmp: str) -> tuple[Path, Path]:
+        kit = _fake_kit(tmp)
+        outside = Path(tmp) / "outside"
+        outside.mkdir()
+        task_dir = _state_path(kit).parent
+        task_dir.rename(outside / "t1")
+        task_dir.symlink_to(outside / "t1")
+        return kit, outside
+
+    def test_every_task_subcommand_refuses_a_symlinked_task(self):
+        commands = [["approve"], ["run", "--interval", "1", "--max-duration", "1h"], ["status"], ["stop"],
+                    ["watch", "--once"], ["go", "--grace", "0", "--no-watch"], ["accept", "1"]]
+        with tempfile.TemporaryDirectory() as tmp:
+            kit, outside = self._symlinked_task(tmp)
+            before = {p.name: p.read_bytes() for p in (outside / "t1").iterdir()}
+            with mock.patch.object(env_mod, "update_state") as writer, \
+                    mock.patch.object(runner, "run") as run, \
+                    mock.patch.object(cli.accept, "accept_node") as accept_node:
+                for command in commands:
+                    with self.subTest(command=command[0]):
+                        spawns: list = []
+                        argv = [command[0], "demo", "t1", "--kit-root", str(kit), *command[1:]]
+                        code, _, err = self._main(argv, "t1\n", spawn=lambda *a: spawns.append(a) or 1,
+                                                  open_watch=lambda *a: 0)
+                        self.assertEqual(code, 1)
+                        self.assertIn("symlink", err)
+                        self.assertNotIn("Traceback", err)
+                        self.assertEqual(spawns, [])
+                writer.assert_not_called()
+                run.assert_not_called()
+                accept_node.assert_not_called()
+            self.assertEqual({p.name: p.read_bytes() for p in (outside / "t1").iterdir()}, before)
+
+    def test_broken_symlinked_state_is_refused(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            kit = _fake_kit(tmp)
+            _state_path(kit).unlink()
+            _state_path(kit).symlink_to(Path(tmp) / "outside" / "absent.toml")
+            code, _, err = self._main(["status", "demo", "t1", "--kit-root", str(kit)])
+            self.assertEqual(code, 1)
+            self.assertIn("symlink", err)
+
+    def test_approval_never_follows_a_planted_temporary_file(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            kit = _fake_kit(tmp)
+            planted = _state_path(kit).parent / ".state.toml.approve-tmp"
+            planted.symlink_to(Path(tmp) / "outside" / "absent" / "x.toml")
+            code, _, err = self._main(["approve", "demo", "t1", "--kit-root", str(kit)], "t1\n")
+            self.assertEqual(code, 0, err)
+            self.assertIsNotNone(env_mod.envelope_from_doc(state.read_state(_state_path(kit))).approval)
+            self.assertTrue(planted.is_symlink())
+            self.assertFalse(_state_path(kit).is_symlink())
+            self.assertEqual(sorted(p.name for p in _state_path(kit).parent.iterdir()),
+                             sorted([runner.LOCK_NAME, ".state.lock", ".state.toml.approve-tmp", HANDOFF, "state.toml"]))
+
+    def test_stop_refuses_a_symlinked_stop_file(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            kit = _fake_kit(tmp)
+            task_dir = _state_path(kit).parent
+            (task_dir / runner.LOCK_NAME).write_text('{"pid": 1}', encoding="utf-8")
+            (task_dir / runner.STOP_NAME).symlink_to(Path(tmp) / "outside" / "absent" / "stop")
+            code, _, err = self._main(["stop", "demo", "t1", "--kit-root", str(kit)])
+            self.assertEqual(code, 1)
+            self.assertIn(runner.STOP_NAME, err)
+            self.assertNotIn("Traceback", err)
+
+    def test_go_refuses_a_symlinked_log_before_approving(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            kit = _fake_kit(tmp)
+            (_state_path(kit).parent / runner.LOG_NAME).symlink_to(Path(tmp) / "outside" / "absent" / "log")
+            spawns: list = []
+            code, _, err = self._main(["go", "demo", "t1", "--kit-root", str(kit), "--grace", "0", "--no-watch"],
+                                      spawn=lambda *a: spawns.append(a) or 1)
+            self.assertEqual((code, spawns), (1, []))
+            self.assertIn(runner.LOG_NAME, err)
+            self.assertIsNone(env_mod.envelope_from_doc(state.read_state(_state_path(kit))).approval)
+
+    def test_lock_is_refused_by_status_go_and_stop(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            kit = _fake_kit(tmp)
+            (_state_path(kit).parent / runner.LOCK_NAME).symlink_to("unused")
+            for command in ("status", "go", "stop"):
+                with self.subTest(command=command), \
+                        mock.patch.object(Path, "read_text", side_effect=AssertionError("unexpected text read")), \
+                        mock.patch.object(Path, "write_text", side_effect=AssertionError("unexpected text write")), \
+                        mock.patch.object(env_mod, "approve_on_dispatch") as approve:
+                    args = [command, "demo", "t1", "--kit-root", str(kit)]
+                    if command == "go":
+                        args.append("--no-watch")
+                    spawn = mock.Mock(side_effect=AssertionError("unexpected launch"))
+                    code, _, err = self._main(args, spawn=spawn)
+                    self.assertEqual(code, 1, err)
+                    self.assertIn("symlink", err)
+                    approve.assert_not_called()
+                    spawn.assert_not_called()
+
+    def test_kit_with_spaces_and_accents_approves(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            spaced = Path(tmp) / "meu kit — ação"
+            spaced.mkdir()
+            kit = _fake_kit(str(spaced))
+            code, _, err = self._main(["approve", "demo", "t1", "--kit-root", str(kit)], "t1\n")
+            self.assertEqual(code, 0, err)
+            code, out, err = self._main(["status", "demo", "t1", "--kit-root", str(kit)])
+            self.assertEqual(code, 0, err)
+            self.assertIn("envelope: approved", out)
 
 
 class FakeRunnerDeps:
@@ -199,10 +320,13 @@ class RunStatusStopCliTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             kit = _fake_kit(tmp)
             task_dir = _state_path(kit).parent
-            (task_dir / runner.LOCK_NAME).write_text('{"pid": 1}', encoding="utf-8")
-            code, out, _ = self._run(["stop", "demo", "t1", "--kit-root", str(kit)])
-            self.assertEqual(code, 0)
-            self.assertTrue((task_dir / runner.STOP_NAME).exists())
+            owner = locks.RunLock.acquire(task_dir, recover=False, confirm_recover=None)
+            try:
+                code, out, _ = self._run(["stop", "demo", "t1", "--kit-root", str(kit)])
+                self.assertEqual(code, 0)
+                self.assertEqual((task_dir / runner.STOP_NAME).read_text().strip(), owner.run_id)
+            finally:
+                owner.release()
 
 
 class McpCliTests(unittest.TestCase):
@@ -226,6 +350,8 @@ class GoCliTests(unittest.TestCase):
         self.watched = []
 
         def spawn(argv, cwd, log_path):
+            child_lock = locks.RunLock.acquire(_state_path(kit).parent, recover=False, confirm_recover=None)
+            child_lock.release()
             spawns.append((list(argv), cwd, log_path))
             return 4321
 

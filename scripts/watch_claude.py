@@ -29,12 +29,15 @@ from typing import Callable
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
-from scripts import common, status_claude
+from scripts import common, handoff_sync, status_claude, task_paths
 from scripts import state as state_module
 
 REASON_STATE_CHANGED = "state_changed"
 REASON_WAITING_APPROVAL = "waiting_approval"
 REASON_TIMED_OUT = "timed_out"
+
+# `last` after a deferred first observation: equal to no classification.
+_PROVISIONAL = "<provisional>"
 
 
 class AmbiguousSessionError(RuntimeError):
@@ -53,19 +56,6 @@ class AmbiguousSessionError(RuntimeError):
 
 def _describe_filters(cwd: str | None, title_prefix: str | None, native_id: str | None, nn: int | None) -> str:
     return f"cwd={cwd!r}, title_prefix={title_prefix!r}, id={native_id!r}, nn={nn!r}"
-
-
-def _within_launch_idle_grace(state_path: str, nn: int, classification: str, session: dict | None) -> bool:
-    """Whether a skipped `finished` write was the launch grace, not a no-op.
-
-    `record_observed_transition` only skips a legal `launched -> finished`
-    for an idle end of turn when `LAUNCH_IDLE_GRACE` has not elapsed.
-    """
-
-    if classification != "finished" or session is None or not status_claude.is_idle_end_of_turn(session):
-        return False
-    doc = state_module.read_state(state_path)
-    return state_module.get_assignment(doc, nn).state == "launched"
 
 
 @dataclasses.dataclass
@@ -125,11 +115,18 @@ def run_watch(
     observed. Not attempted for `waiting_approval`/timeout exits (out of
     this finding's scope) or for the inconclusive `"unknown"` polls above.
 
-    F3 (F6 review): when that write is skipped because the node is still
-    `launched` and its idle end of turn is inside `LAUNCH_IDLE_GRACE`, the
-    `finished` is not reported; polling continues until the write happens
-    or `max_duration`. `now` supplies the write's timestamp (wall clock by
-    default). Without `state_path`/`nn` nothing changes.
+    F3 (F6 review): when `status_claude.observed_state` defers a
+    `finished` (the node is still `launched` and its idle end of turn is
+    inside `LAUNCH_IDLE_GRACE`), the `finished` is not reported; polling
+    continues until the write happens or `max_duration`. A deferred first
+    observation is not kept as the baseline, so the first eligible poll
+    after the grace records it. `now` supplies the timestamp of both the
+    decision and the write (wall clock by default). Without
+    `state_path`/`nn` nothing changes.
+
+    With persistence enabled, each poll reads the assignment before
+    querying the manager. A concurrent change to that assignment discards
+    the observation without replacing the last classification.
     """
 
     if interval <= 0:
@@ -139,9 +136,15 @@ def run_watch(
 
     start = clock()
     last: str | None = None
+    last_poll: tuple[str | None, dict | None] = (None, None)
     first_pass = True
 
     while True:
+        expected = None
+        if state_path is not None and nn is not None:
+            path = task_paths.validate_explicit_state(state_path)
+            expected = state_module.read_state(path).get_assignment(nn)
+
         sessions = get_sessions()
         matches = status_claude.find_task_sessions(
             sessions, cwd=cwd, title_prefix=title_prefix, native_id=native_id, nn=nn
@@ -161,23 +164,43 @@ def run_watch(
         # change on its own, and it must not overwrite `last`.
         transient_unknown = classification == "unknown" and last is not None and last != "unknown"
 
-        if classification == "waiting_approval":
-            return WatchOutcome(REASON_WAITING_APPROVAL, classification, session, elapsed)
-        # An idle end of turn inside LAUNCH_IDLE_GRACE is not recorded (F3),
-        # so it is not a change yet: keep `last` and poll again.
-        deferred = False
-        if not transient_unknown and not first_pass and classification != last:
-            if state_path is not None and nn is not None:
-                wrote = status_claude.record_observed_transition(
-                    state_path, nn, classification, at=now() if now else None, session=session
-                )
-                deferred = not wrote and _within_launch_idle_grace(state_path, nn, classification, session)
-            if not deferred:
+        try:
+            if expected is not None and classification in status_claude.G2_TARGET_BY_CLASSIFICATION:
+                path = task_paths.validate_explicit_state(state_path)
+                if state_module.read_state(path).get_assignment(nn) != expected:
+                    raise status_claude.ObservationConflict()
+
+            if classification == "waiting_approval":
+                return WatchOutcome(REASON_WAITING_APPROVAL, classification, session, elapsed)
+            # The grace decision and the write use the same timestamp.
+            deferred = False
+            at = None
+            if expected is not None:
+                at = now() if now else status_claude._now()
+                if classification == "finished":
+                    deferred = status_claude.observed_state(expected, session, at=at) is None
+            if not transient_unknown and not first_pass and classification != last and not deferred:
+                if expected is not None:
+                    status_claude.record_observed_transition(
+                        state_path, nn, classification, at=at, session=session,
+                        expected=expected, raise_on_conflict=True,
+                    )
                 return WatchOutcome(REASON_STATE_CHANGED, classification, session, elapsed)
+        except status_claude.ObservationConflict:
+            if elapsed >= max_duration:
+                return WatchOutcome(REASON_TIMED_OUT, *last_poll, elapsed)
+            sleep(interval)
+            continue
+
         if elapsed >= max_duration:
             return WatchOutcome(REASON_TIMED_OUT, classification, session, elapsed)
 
-        if not transient_unknown and not deferred:
+        last_poll = classification, session
+        if deferred and first_pass:
+            # A provisional first observation is no baseline: the first
+            # eligible poll after the grace is then a change to record.
+            last, first_pass = _PROVISIONAL, False
+        elif not transient_unknown and not deferred:
             last, first_pass = classification, False
         sleep(interval)
 
@@ -212,6 +235,14 @@ def main(argv: list[str] | None = None) -> int:
         print("error: --state requires --nn (to know which assignment to persist to)", file=sys.stderr)
         return 2
 
+    if args.state is not None:
+        # Plan stage 3: the same confinement as `scripts.state` before anything is read or written.
+        try:
+            task_paths.validate_explicit_state(args.state)
+        except task_paths.TaskPathError as exc:
+            print(f"error: {exc}", file=sys.stderr)
+            return 2
+
     def get_sessions() -> list[dict]:
         try:
             return common.list_manager_sessions()
@@ -229,7 +260,8 @@ def main(argv: list[str] | None = None) -> int:
             nn=args.nn,
             state_path=args.state,
         )
-    except AmbiguousSessionError as exc:
+    except (AmbiguousSessionError, state_module.StateError, task_paths.TaskPathError,
+            handoff_sync.HandoffError, common.GitCommandFailed, OSError) as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 2
     print(f"{outcome.reason} classification={outcome.classification!r} elapsed={outcome.elapsed:.1f}s")

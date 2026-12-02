@@ -41,9 +41,11 @@ import re
 from pathlib import Path
 from typing import Callable, TextIO
 
+from scripts import task_paths
 from scripts.launch_claude import LaunchRefused, _check_forbidden_allowlist
 from scripts.marina import handoff_gen
-from scripts.state import StateDoc, StateError, read_state, write_state
+from scripts.locks import run_guard
+from scripts.state import StateDoc, StateError, read_state, update_state
 from scripts.state.model import mode_for_role
 
 REVIEW_MODES = ("each_stage", "final")
@@ -321,27 +323,28 @@ def _stage_scope_errors(env: Envelope, kit_root: Path) -> list[str]:
     return errors
 
 
+def template_path(handoff: str, *, task_dir: Path) -> Path:
+    """The checked file path for a stage template, even when the draft has yet to create it."""
+
+    if handoff_gen.CANONICAL_NAME_RE.fullmatch(Path(handoff).name):
+        raise task_paths.TaskPathError(
+            f"handoff {handoff!r} uses a canonical assignment file name; name templates like stage-<n>-handoff-template.md"
+        )
+    return task_paths.validate_relative_task_file(handoff, task_dir=task_dir)
+
+
 def _handoff_errors(env: Envelope, task_dir: Path) -> list[str]:
     errors = []
-    root = task_dir.resolve()
     for index, stage in enumerate(env.stages):
-        if os.path.isabs(stage.handoff):
-            errors.append(f"stages[{index}] handoff {stage.handoff!r} must be relative to the task directory")
-            continue
-        if handoff_gen.CANONICAL_NAME_RE.fullmatch(Path(stage.handoff).name):
-            errors.append(
-                f"stages[{index}] handoff {stage.handoff!r} uses a canonical assignment file name; "
-                "name templates like stage-<n>-handoff-template.md"
-            )
-            continue
-        resolved = (task_dir / stage.handoff).resolve()
-        if not resolved.is_relative_to(root):
-            errors.append(f"stages[{index}] handoff {stage.handoff!r} resolves outside the task directory")
-        elif not resolved.is_file():
-            errors.append(f"stages[{index}] handoff {stage.handoff!r} does not exist in the task directory")
+        prefix = f"stages[{index}] handoff {stage.handoff!r}"
+        try:
+            text = template_path(stage.handoff, task_dir=task_dir).read_text(encoding="utf-8")
+        except FileNotFoundError:
+            errors.append(f"{prefix} does not exist in the task directory")
+        except (task_paths.TaskPathError, OSError, UnicodeError) as exc:
+            errors.append(f"{prefix}: {exc}")
         else:
-            text = resolved.read_text(encoding="utf-8")
-            errors += [f"stages[{index}] handoff {stage.handoff!r}: {e}" for e in handoff_gen.template_errors(text)]
+            errors += [f"{prefix}: {e}" for e in handoff_gen.template_errors(text)]
     return errors
 
 
@@ -420,13 +423,24 @@ def validate_envelope(env: Envelope, *, doc: StateDoc, kit_root: Path, task_dir:
     return errors
 
 
+def template_signatures(env: Envelope, *, task_dir: Path) -> tuple[tuple[int, ...], ...]:
+    """File identities and change stamps for rechecking a hash under the state lock."""
+
+    signatures = []
+    for stage in env.stages:
+        stat = template_path(stage.handoff, task_dir=task_dir).stat()
+        signatures.append((stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns))
+    return tuple(signatures)
+
+
 def compute_hash(env: Envelope, *, task_dir: Path) -> str:
     """sha256 of the envelope without approval plus every stage handoff's bytes."""
 
+    templates = [template_path(stage.handoff, task_dir=task_dir) for stage in env.stages]
     body = envelope_to_raw(dataclasses.replace(env, approval=None))
     h = hashlib.sha256(json.dumps(body, sort_keys=True, ensure_ascii=False, separators=(",", ":")).encode("utf-8"))
-    for stage in env.stages:
-        h.update(b"\0" + stage.handoff.encode("utf-8") + b"\0" + (task_dir / stage.handoff).read_bytes())
+    for stage, path in zip(env.stages, templates):
+        h.update(b"\0" + stage.handoff.encode("utf-8") + b"\0" + path.read_bytes())
     return h.hexdigest()
 
 
@@ -481,7 +495,11 @@ def _load_valid(state_path: Path, *, kit_root: Path, stderr: TextIO, prog: str):
         for error in errors:
             print(f"{prog}: {error}", file=stderr)
         return None
-    return doc, env, compute_hash(env, task_dir=task_dir)
+    try:
+        return doc, env, compute_hash(env, task_dir=task_dir)
+    except (OSError, task_paths.TaskPathError) as exc:
+        print(f"{prog}: cannot hash the envelope: {exc}", file=stderr)
+        return None
 
 
 def _record_approval(state_path: Path, doc: StateDoc, env: Envelope, sha256: str, *,
@@ -491,20 +509,26 @@ def _record_approval(state_path: Path, doc: StateDoc, env: Envelope, sha256: str
     envelope or a stage template changed while the human waited."""
 
     task_dir = Path(state_path).parent
-    fresh = read_state(state_path)
-    try:
-        unchanged = fresh.envelope == doc.envelope and compute_hash(env, task_dir=task_dir) == sha256
-    except OSError:
-        unchanged = False
-    if not unchanged:
-        print(f"{prog}: the envelope or a handoff changed while waiting; nothing written", file=stderr)
-        return False
     at = now()
-    fresh.envelope = envelope_to_raw(dataclasses.replace(env, approval=Approval(at=at, sha256=sha256)))
-    fresh.task.updated_at = at
-    _write_state_atomically(Path(state_path), fresh)
-    return True
 
+    def record(fresh: StateDoc) -> bool:
+        if (fresh.task.created_at != doc.task.created_at or fresh.task.targets != doc.task.targets
+                or fresh.envelope != doc.envelope or template_signatures(env, task_dir=task_dir) != signatures):
+            return False
+        fresh.envelope = envelope_to_raw(dataclasses.replace(env, approval=Approval(at=at, sha256=sha256)))
+        fresh.task.updated_at = at
+        return True
+
+    try:
+        with run_guard(task_dir):
+            signatures = template_signatures(env, task_dir=task_dir)
+            if compute_hash(env, task_dir=task_dir) == sha256 and update_state(state_path, record):
+                return True
+    except (OSError, StateError, task_paths.TaskPathError) as exc:
+        print(f"{prog}: cannot record approval: {exc}", file=stderr)
+        return False
+    print(f"{prog}: the envelope or a handoff changed while waiting; nothing written", file=stderr)
+    return False
 
 def approve(
     state_path: Path,
@@ -589,12 +613,3 @@ def approve_on_dispatch(
         return 1
     print(f"approved on dispatch {doc.task.slug} sha256={sha256}", file=stdout)
     return 0
-
-
-def _write_state_atomically(state_path: Path, doc: StateDoc) -> None:
-    tmp = state_path.with_name(f".{state_path.name}.approve-tmp")
-    try:
-        write_state(tmp, doc)
-        os.replace(tmp, state_path)
-    finally:
-        tmp.unlink(missing_ok=True)

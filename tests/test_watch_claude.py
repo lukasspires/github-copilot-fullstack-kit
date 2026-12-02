@@ -13,6 +13,7 @@ import io
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 from scripts import state as st
 from scripts import watch_claude
@@ -360,6 +361,25 @@ class MainCliAmbiguityTests(unittest.TestCase):
         self.assertEqual(rc, 0)
         self.assertIn("working", out)
 
+    def test_symlinked_state_is_refused_before_watching(self):
+        """Plan stage 3: `--state` gets the same confinement as `scripts.state`."""
+
+        with tempfile.TemporaryDirectory() as tmp:
+            outside = Path(tmp) / "outside.toml"
+            _write_scratch_state(outside, assignment_state="launched")
+            before = outside.read_bytes()
+            link = Path(tmp) / "linked-state.toml"
+            link.symlink_to(outside)
+            with mock.patch.object(watch_claude, "run_watch") as watcher:
+                rc, out, err = self._run_main_with(
+                    self._sessions(),
+                    ["--interval", "1", "--max-duration", "1", "--nn", "1", "--state", str(link)],
+                )
+            self.assertEqual(rc, 2)
+            self.assertIn("symlink", err)
+            watcher.assert_not_called()
+            self.assertEqual(outside.read_bytes(), before)
+
 
 class RunWatchStateRecordingTests(unittest.TestCase):
     """Finding 2 (tooling-gaps-fix): `run_watch` persists the observed
@@ -391,6 +411,69 @@ class RunWatchStateRecordingTests(unittest.TestCase):
         self.assertEqual(a.events[-1].by, "status")
         self.assertEqual(a.native.last_seen, "finished")
 
+    def test_stale_idle_during_manager_query_is_discarded_until_fresh_poll(self):
+        _write_scratch_state(self.state_path, assignment_state="working")
+        busy = _session(id="abc123", status="busy")
+        idle = _session(id="abc123", status="idle")
+        done = _session(id="abc123", state="done")
+        doc = st.read_state(self.state_path)
+        doc.get_assignment(1).native.id = busy["id"]
+        st.write_state(self.state_path, doc)
+        clock = _FakeClock(step=0)
+        snapshots = iter([busy, idle, done])
+
+        def manager():
+            session = next(snapshots)
+            if session is idle:
+                def wait_for_approval(fresh):
+                    assignment = fresh.get_assignment(1)
+                    st.append_event(assignment, "waiting_approval", by="concurrent", at=AT)
+                st.update_state(self.state_path, wait_for_approval)
+            elif session is done:
+                current = st.read_state(self.state_path).get_assignment(1)
+                self.assertEqual(current.state, "waiting_approval")
+                self.assertEqual(current.events[-1].by, "concurrent")
+            return [session]
+
+        outcome = watch_claude.run_watch(
+            manager, interval=1, max_duration=4, title_prefix="demo-task —",
+            nn=1, state_path=str(self.state_path), clock=clock,
+            sleep=lambda seconds: setattr(clock, "t", clock.t + seconds),
+            now=lambda: AT + datetime.timedelta(seconds=clock.t),
+        )
+        self.assertEqual(outcome.reason, watch_claude.REASON_STATE_CHANGED)
+        self.assertEqual(outcome.session, done)
+        assignment = st.read_state(self.state_path).get_assignment(1)
+        self.assertEqual(assignment.state, "finished")
+        self.assertEqual([event.by for event in assignment.events[-2:]], ["concurrent", "status"])
+        self.assertEqual(assignment.events[-1].at, AT + datetime.timedelta(seconds=2))
+
+    def test_compare_and_set_conflict_at_write_keeps_watching(self):
+        _write_scratch_state(self.state_path, assignment_state="working")
+        queue = _Queue([
+            [_session(status="busy")],
+            [self._idle_session()],
+            [_session(status="waiting", waitingFor="permission prompt")],
+        ])
+        update_state = st.update_state
+
+        def concurrent_update(path, mutate):
+            def wait_for_approval(doc):
+                st.append_event(doc.get_assignment(1), "waiting_approval", by="concurrent", at=AT)
+            update_state(path, wait_for_approval)
+            return update_state(path, mutate)
+
+        with mock.patch.object(st, "update_state", side_effect=concurrent_update):
+            outcome = watch_claude.run_watch(
+                queue, interval=1, max_duration=4, title_prefix="demo-task —",
+                nn=1, state_path=str(self.state_path), clock=_FakeClock(),
+                sleep=lambda seconds: None, now=lambda: AT,
+            )
+        self.assertEqual(outcome.reason, watch_claude.REASON_WAITING_APPROVAL)
+        assignment = st.read_state(self.state_path).get_assignment(1)
+        self.assertEqual(assignment.state, "waiting_approval")
+        self.assertEqual(assignment.events[-1].by, "concurrent")
+
     def test_does_not_record_on_waiting_approval_exit(self):
         """Finding 2's recording is scoped to the `state_changed` exit
         only (explicit in the handoff) — not the `waiting_approval` exit,
@@ -412,12 +495,25 @@ class RunWatchStateRecordingTests(unittest.TestCase):
         _write_scratch_state(self.state_path, assignment_state="launched")
         before = self.state_path.read_text(encoding="utf-8")
         queue = _Queue([[_session(state="working")], [_session(state="done")]])
-        outcome = watch_claude.run_watch(
-            queue, interval=5, max_duration=1000, title_prefix="demo-task —",
-            sleep=lambda s: None, clock=_FakeClock(step=1),
-        )
+        with mock.patch.object(st, "read_state", side_effect=AssertionError("unexpected state read")):
+            outcome = watch_claude.run_watch(
+                queue, interval=5, max_duration=1000, title_prefix="demo-task —", nn=1,
+                sleep=lambda s: None, clock=_FakeClock(step=1),
+            )
         self.assertEqual(outcome.reason, watch_claude.REASON_STATE_CHANGED)
         self.assertEqual(self.state_path.read_text(encoding="utf-8"), before)
+
+    def test_already_recorded_state_change_is_reported_without_a_duplicate_event(self):
+        _write_scratch_state(self.state_path, assignment_state="finished")
+        before = self.state_path.read_bytes()
+        queue = _Queue([[_session(status="busy")], [_session(state="done")]])
+        outcome = watch_claude.run_watch(
+            queue, interval=1, max_duration=4, title_prefix="demo-task —",
+            nn=1, state_path=str(self.state_path), clock=_FakeClock(),
+            sleep=lambda seconds: None, now=lambda: AT,
+        )
+        self.assertEqual((outcome.reason, outcome.classification), (watch_claude.REASON_STATE_CHANGED, "finished"))
+        self.assertEqual(self.state_path.read_bytes(), before)
 
     def test_no_recording_for_the_transient_unknown_guard_case(self):
         """Findings 2 and 3 compose correctly: a transient `unknown` never
@@ -497,6 +593,82 @@ class RunWatchStateRecordingTests(unittest.TestCase):
         self.assertEqual(outcome.reason, watch_claude.REASON_STATE_CHANGED)
         self.assertEqual(outcome.classification, "finished")
         self.assertEqual(st.read_state(self.state_path).get_assignment(1).state, "prepared")
+
+
+class RunWatchObservedStateParityTests(unittest.TestCase):
+    """Stage 2: the watch defers and records through `status_claude.observed_state`."""
+
+    def setUp(self):
+        self.tmpdir = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmpdir.cleanup)
+        self.state_path = Path(self.tmpdir.name) / "state.toml"
+
+    def test_idle_on_a_launched_node_at_the_grace_boundaries(self):
+        for label, idle in (("working/idle", {"state": "working", "status": "idle"}),
+                            ("blocked/idle", {"state": "blocked", "status": "idle"})):
+            for offset, recorded in ((0, False), (59, False), (60, True), (61, True)):
+                with self.subTest(session=label, offset=offset):
+                    _write_scratch_state(self.state_path, assignment_state="launched")
+                    at = AT + datetime.timedelta(seconds=offset)
+                    queue = _Queue([[_session(state="working", status="busy")], [_session(**idle)]])
+                    outcome = watch_claude.run_watch(
+                        queue, interval=1, max_duration=5, title_prefix="demo-task —",
+                        nn=1, state_path=str(self.state_path),
+                        sleep=lambda s: None, clock=_FakeClock(step=1), now=lambda: at,
+                    )
+                    a = st.read_state(self.state_path).get_assignment(1)
+                    if recorded:
+                        self.assertEqual(outcome.reason, watch_claude.REASON_STATE_CHANGED)
+                        self.assertEqual((a.state, a.events[-1].at), ("finished", at))
+                    else:
+                        self.assertEqual(outcome.reason, watch_claude.REASON_TIMED_OUT)
+                        self.assertEqual(a.state, "launched")
+
+    def test_native_terminal_state_is_recorded_at_once(self):
+        _write_scratch_state(self.state_path, assignment_state="launched")
+        queue = _Queue([[_session(state="working", status="busy")], [_session(state="stopped")]])
+        outcome = watch_claude.run_watch(
+            queue, interval=1, max_duration=5, title_prefix="demo-task —", nn=1, state_path=str(self.state_path),
+            sleep=lambda s: None, clock=_FakeClock(step=1), now=lambda: AT,
+        )
+        self.assertEqual(outcome.reason, watch_claude.REASON_STATE_CHANGED)
+        self.assertEqual(st.read_state(self.state_path).get_assignment(1).state, "finished")
+
+    def test_provisional_idle_first_observation_is_recorded_after_the_grace(self):
+        """An idle first poll inside the grace is not memorized as a permanent
+        `finished` baseline: the first eligible poll after the grace records it."""
+
+        _write_scratch_state(self.state_path, assignment_state="launched")
+        clock = _FakeClock(step=0)
+        queue = _Queue([[_session(state="blocked", status="idle")]])
+        outcome = watch_claude.run_watch(
+            queue, interval=20, max_duration=1000, title_prefix="demo-task —",
+            nn=1, state_path=str(self.state_path),
+            sleep=lambda s: setattr(clock, "t", clock.t + s), clock=clock,
+            now=lambda: AT + datetime.timedelta(seconds=clock.t),
+        )
+        self.assertEqual((outcome.reason, outcome.classification), (watch_claude.REASON_STATE_CHANGED, "finished"))
+        self.assertEqual(outcome.elapsed, 60)
+        self.assertEqual(st.read_state(self.state_path).get_assignment(1).state, "finished")
+
+    def test_first_observation_without_state_is_still_only_a_baseline(self):
+        queue = _Queue([[_session(state="blocked", status="idle")]])
+        outcome = watch_claude.run_watch(
+            queue, interval=1, max_duration=3, title_prefix="demo-task —",
+            sleep=lambda s: None, clock=_FakeClock(step=1), now=lambda: AT,
+        )
+        self.assertEqual((outcome.reason, outcome.classification), (watch_claude.REASON_TIMED_OUT, "finished"))
+
+    def test_first_observation_of_an_already_recorded_node_is_a_baseline(self):
+        _write_scratch_state(self.state_path, assignment_state="working")
+        before = self.state_path.read_text(encoding="utf-8")
+        queue = _Queue([[_session(state="working", status="busy")]])
+        outcome = watch_claude.run_watch(
+            queue, interval=1, max_duration=3, title_prefix="demo-task —", nn=1, state_path=str(self.state_path),
+            sleep=lambda s: None, clock=_FakeClock(step=1), now=lambda: AT,
+        )
+        self.assertEqual(outcome.reason, watch_claude.REASON_TIMED_OUT)
+        self.assertEqual(self.state_path.read_text(encoding="utf-8"), before)
 
 
 class MainCliStateArgumentValidationTests(unittest.TestCase):

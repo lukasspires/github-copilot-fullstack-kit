@@ -13,7 +13,10 @@ kit-tooling development environment may not have it).
 Runtime write scope: the task's handoff metadata, `--state`'s `state.toml`
 and, on success, a `git-before-<NN>.txt` file next to it (all inside
 `.agent-state/<project>/tasks/<task>/`) — never `scripts/`, `tests/`, or a
-target repository. See tests/test_preflight.py::WriteScopeTest for a
+target repository. Plan stage 3: `--state` must be the canonical task's
+`state.toml` (scripts/task_paths.py), checked before it is read; every task
+file is a direct, non-symlinked file of that directory, including a
+`git-before` that does not exist yet. See tests/test_preflight.py::WriteScopeTest for a
 real-filesystem demonstration of this.
 """
 
@@ -30,8 +33,9 @@ from typing import Callable
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
-from scripts import common, handoff_sync, status_claude
-from scripts.state import append_event, read_state, write_state
+from scripts import common, gate, handoff_sync, task_paths
+from scripts.locks import atomic_write_text, run_guard
+from scripts.state import append_event, read_state, update_state
 from scripts.state.model import Assignment, StateDoc, StateError
 
 _SLUG_RE = re.compile(r"^[a-z0-9-]+$")
@@ -88,11 +92,20 @@ def run_preflight(
     the real installed Claude CLI, network, or wall clock).
     """
 
-    reasons: list[str] = []
-    notes: list[str] = []
     now = now or datetime.datetime.now().astimezone()
     kit_root = Path(kit_root)
 
+    # Confinement (plan stage 3) precedes reading the state itself.
+    task_dir = handoff_sync.canonical_task_dir(state_path, kit_root)
+    state_path, kit_root = task_dir / task_paths.STATE_FILE, task_dir.parents[3]
+    with run_guard(task_dir):
+        return _preflight_locked(state_path, nn, kit_root=kit_root, task_dir=task_dir, now=now, which=which,
+                                 list_sessions=list_sessions, git_status_diff=git_status_diff, read_text=read_text)
+
+
+def _preflight_locked(state_path, nn, *, kit_root, task_dir, now, which, list_sessions, git_status_diff, read_text):
+    reasons: list[str] = []
+    notes: list[str] = []
     doc: StateDoc = read_state(state_path)
     assignment: Assignment = doc.get_assignment(nn)
     if assignment.state != "reserved":
@@ -113,7 +126,8 @@ def run_preflight(
 
     # Handoff identity and human-authored content must be sound; launch
     # metadata is mirrored from state before the node can be prepared.
-    handoff_path = kit_root / assignment.handoff
+    # The validated canonical files, never a destination built from the state payload.
+    handoff_path = task_dir / Path(assignment.handoff).name
     handoff_text = ""
     profile_path_str = ""
     sync_fields: list[str] = []
@@ -129,8 +143,6 @@ def run_preflight(
                 profile_path_str = handoff_sync.validate_handoff(handoff_text, assignment, kit_root)
                 synchronized, sync_fields = handoff_sync.synchronize(handoff_text, assignment, kit_root)
                 if sync_fields:
-                    handoff_sync.write_atomic(handoff_path, synchronized, task_dir)
-                    handoff_text = synchronized
                     notes.append(f"synchronized handoff fields: {', '.join(sync_fields)}")
             except handoff_sync.HandoffError as exc:
                 reasons.append(str(exc))
@@ -149,7 +161,7 @@ def run_preflight(
                 reasons.append(f"{candidate} exists but is not a readable regular file")
 
     # Receipt directory exists; receipt for this nn does not exist yet.
-    receipt_path = kit_root / assignment.receipt
+    receipt_path = task_dir / Path(assignment.receipt).name
     if not receipt_path.parent.exists():
         reasons.append(f"receipt directory does not exist: {receipt_path.parent}")
     if receipt_path.exists():
@@ -161,39 +173,50 @@ def run_preflight(
     if missing_commands:
         reasons.append(f"check executable(s) not on PATH: {missing_commands}")
 
-    # git-before snapshot (read-only; written only if everything else passed).
+    # git-before snapshot (read-only; written only if everything else passed),
+    # to a file validated before creation.
+    git_before_path: Path | None = None
+    try:
+        git_before_path = handoff_sync.task_file(task_dir, f"git-before-{nn:02d}.txt")
+    except handoff_sync.HandoffError as exc:
+        reasons.append(str(exc))
     git_before_parts: list[str] = []
     for target in assignment.targets:
         try:
             git_before_parts.append(git_status_diff(target))
+        except common.GitCommandFailed as exc:
+            reasons.append(f"failed to capture git status/diff: {exc}")
         except Exception as exc:  # pragma: no cover - defensive, read-only call
-            reasons.append(f"failed to capture git status/diff for {target}: {exc}")
+            reasons.append(f"failed to capture git status/diff for {target!r} ({type(exc).__name__})")
 
-    # Native manager: same-title-prefix sessions, flag any already `working`.
-    try:
-        sessions = list_sessions()
-    except common.ManagerUnavailable as exc:
-        notes.append(f"native manager unavailable, skipped: {exc}")
-    else:
-        prefix = f"{doc.task.slug} —"
-        for session in sessions:
-            common.validate_manager_session_schema(session)
-            # classify_session, not `state` alone: a finished --bg session can stay `working`/`idle`.
-            if session.get("name", "").startswith(prefix) and status_claude.classify_session(session) == "working":
-                reasons.append(f"a native session for this task is already working: {session.get('name')}")
+    sessions, manager_error = gate.collect_sessions(list_sessions)
+    gate_result = gate.check_existing_node(state_path, doc, assignment, kit_root=kit_root,
+                                           sessions=sessions, manager_error=manager_error)
+    reasons.extend(gate_result.reasons)
+    notes.extend(gate_result.notes)
 
     ok = not reasons
-    if ok:
-        git_before_path = task_dir / f"git-before-{nn:02d}.txt"
-        git_before_path.write_text("\n".join(git_before_parts) + "\n", encoding="utf-8")
-        assignment.git_before = str(git_before_path.relative_to(kit_root))
-        event_note = f"synchronized: {', '.join(sync_fields)}" if sync_fields else ""
-        append_event(assignment, "prepared", by="preflight", note=event_note, at=now)
-    else:
-        append_event(assignment, "preparation_failed", by="preflight", note=reasons[0], at=now)
 
-    doc.task.updated_at = now
-    write_state(state_path, doc)
+    def prepare(fresh: StateDoc) -> None:
+        current = fresh.get_assignment(nn)
+        if fresh.task.created_at != doc.task.created_at or current != assignment:
+            raise StateError(f"nn={nn} changed during preflight; retry from current state")
+        handoff_sync.validate_task_paths(state_path, fresh, current, kit_root)
+        if (ok or sync_fields) and handoff_path.read_text(encoding="utf-8") != handoff_text:
+            raise StateError(f"handoff for nn={nn} changed during preflight")
+        if sync_fields:
+            handoff_sync.write_atomic(handoff_path, synchronized, task_dir)
+        if ok:
+            assert git_before_path is not None
+            atomic_write_text(git_before_path, "\n".join(git_before_parts) + "\n", within=task_dir)
+            current.git_before = str(git_before_path.relative_to(kit_root))
+            event_note = f"synchronized: {', '.join(sync_fields)}" if sync_fields else ""
+            append_event(current, "prepared", by="preflight", note=event_note, at=now)
+        else:
+            append_event(current, "preparation_failed", by="preflight", note=reasons[0], at=now)
+        fresh.task.updated_at = now
+
+    update_state(state_path, prepare)
     return PreflightResult(ok=ok, reasons=reasons, notes=notes)
 
 
@@ -216,7 +239,7 @@ def main(argv: list[str] | None = None) -> int:
 
     try:
         result = run_preflight(args.state, args.nn, kit_root=args.kit_root)
-    except (StateError, handoff_sync.HandoffError, FileNotFoundError) as exc:
+    except (StateError, handoff_sync.HandoffError, task_paths.TaskPathError, OSError) as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 2
     for note in result.notes:

@@ -33,16 +33,15 @@ from __future__ import annotations
 import argparse
 import datetime
 import json
-import re
 import sys
 import time
 from pathlib import Path
 from typing import Callable, TextIO
 
-from scripts.marina import accept, envelope, hooks, mcp_server, runner, usage_limit, watch
+from scripts import task_paths
+from scripts.marina import accept, envelope, hooks, mcp_server, run_files, runner, usage_limit, watch
 from scripts.state import StateError, read_state
 
-_SLUG_RE = re.compile(r"^[a-z0-9-]+$")
 _DEFAULT_KIT_ROOT = Path(__file__).resolve().parents[2]
 _NOTIFY_HELP = ("command run once per entry into waiting_approval and on a usage_limit stop; its environment "
                 "carries MARINA_EVENT, MARINA_TASK, MARINA_NN and MARINA_REASON")
@@ -104,15 +103,25 @@ def _run_hook(args: argparse.Namespace, *, stdin: TextIO, stderr: TextIO) -> int
 
 
 def _state_path(args: argparse.Namespace, stderr: TextIO) -> Path | None:
-    for label, value in (("project", args.project), ("task", args.task)):
-        if not _SLUG_RE.fullmatch(value):
-            print(f"marina {args.command}: {label} must match ^[a-z0-9-]+$, got {value!r}", file=stderr)
-            return None
-    state_path = Path(args.kit_root) / ".agent-state" / args.project / "tasks" / args.task / "state.toml"
+    """The canonical `state.toml` (scripts/task_paths.py), or None after a readable refusal."""
+
+    try:
+        state_path = task_paths.task_state_path(args.kit_root, args.project, args.task)
+    except task_paths.TaskPathError as exc:
+        print(f"marina {args.command}: task path refused: {exc}", file=stderr)
+        return None
     if not state_path.is_file():
         print(f"marina {args.command}: no state.toml at {state_path}", file=stderr)
         return None
     return state_path
+
+
+def _task_file(args: argparse.Namespace, state_path: Path, name: str, stderr: TextIO) -> Path | None:
+    try:
+        return run_files.task_file(state_path.parent, name)
+    except task_paths.TaskPathError as exc:
+        print(f"marina {args.command}: task path refused: {exc}", file=stderr)
+        return None
 
 
 def _run_approve(
@@ -179,8 +188,15 @@ def _run_go(
             print(f"marina go: --{exc}", file=stderr)
             return 1
     kit_root, task_dir = Path(args.kit_root), state_path.parent
+    log = _task_file(args, state_path, run_files.LOG_NAME, stderr)
+    if log is None:
+        return 1
     # Never approve under a running run: it would start obeying the new hash.
-    pid = runner.live_lock_pid(task_dir)
+    try:
+        pid = run_files.live_lock_pid(task_dir)
+    except (task_paths.TaskPathError, OSError) as exc:
+        print(f"marina go: task path refused: {exc}", file=stderr)
+        return 1
     if pid is not None:
         print(f"marina go: run already in progress (pid {pid}); `marina status {args.project} {args.task}`",
               file=stdout)
@@ -198,7 +214,6 @@ def _run_go(
         return 1
     argv = runner.run_argv(kit_root, args.project, args.task, interval=args.interval,
                            max_duration=args.max_duration or env.max_duration, notify_cmd=args.notify_cmd)
-    log = task_dir / runner.LOG_NAME
     pid = spawn(argv, kit_root, log)
     print(f"marina go: marina run started, pid {pid}; log {log}", file=stdout)
     print(f"follow it with `marina status {args.project} {args.task}` or `marina watch {args.project} "
@@ -228,7 +243,7 @@ def _run_status(args: argparse.Namespace, *, stdout: TextIO, stderr: TextIO) -> 
         return 1
     try:
         lines = runner.status_lines(state_path)
-    except (StateError, OSError) as exc:
+    except (StateError, OSError, task_paths.TaskPathError) as exc:
         print(f"marina status: {exc}", file=stderr)
         return 1
     print("\n".join(lines), file=stdout)
@@ -239,7 +254,12 @@ def _run_stop(args: argparse.Namespace, *, stdout: TextIO, stderr: TextIO) -> in
     state_path = _state_path(args, stderr)
     if state_path is None:
         return 1
-    if not runner.request_stop(state_path):
+    try:
+        requested = run_files.request_stop(state_path)
+    except (task_paths.TaskPathError, OSError) as exc:
+        print(f"marina stop: {exc}", file=stderr)
+        return 1
+    if not requested:
         print(f"marina stop: no marina run in progress for {args.project}/{args.task}", file=stderr)
         return 1
     print(f"marina stop: stop requested for {args.project}/{args.task}", file=stdout)

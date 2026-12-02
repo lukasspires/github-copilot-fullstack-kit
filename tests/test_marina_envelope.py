@@ -10,13 +10,16 @@ from __future__ import annotations
 
 import copy
 import datetime
+import hashlib
 import io
+import json
 import os
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
-from scripts import state
+from scripts import state, task_paths
 from scripts.marina import envelope as env_mod
 from scripts.marina.envelope import EnvelopeError
 
@@ -360,6 +363,35 @@ class HashTests(unittest.TestCase):
             self.assertEqual(first, second)
             self.assertRegex(first, r"^[0-9a-f]{64}$")
 
+    def test_template_paths_are_checked_before_any_hash_read(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            fx = TaskFixture(tmp)
+            (fx.task_dir / "alias.md").symlink_to(HANDOFF)
+            (fx.task_dir / "alias-dir").symlink_to("unused", target_is_directory=True)
+            for handoff in ("alias.md", "alias-dir/template.md", f"./{HANDOFF}", f"sub/../{HANDOFF}"):
+                with self.subTest(handoff=handoff), mock.patch.object(
+                    Path, "open", side_effect=AssertionError("template read before validation"),
+                ):
+                    raw = raw_envelope(stages=[{"role": "java-backend", "handoff": path}
+                                               for path in (HANDOFF, handoff)])
+                    with self.assertRaises(task_paths.TaskPathError):
+                        self._hash(fx, raw)
+
+    def test_nested_template_keeps_the_approved_hash_format(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            fx = TaskFixture(tmp)
+            nested = f"modelos de ação/{HANDOFF}"
+            path = fx.task_dir / nested
+            path.parent.mkdir()
+            template_bytes = TEMPLATE.replace("\n", "\r\n").encode()
+            path.write_bytes(template_bytes)
+            raw = raw_envelope(stages=[{"role": "java-backend", "handoff": nested}])
+            env = env_mod.parse_envelope(raw)
+            self.assertEqual(env_mod.validate_envelope(env, doc=fx.doc(), kit_root=KIT_ROOT, task_dir=fx.task_dir), [])
+            body = json.dumps(raw, sort_keys=True, ensure_ascii=False, separators=(",", ":")).encode()
+            self.assertEqual(self._hash(fx, raw), hashlib.sha256(body + b"\0" + nested.encode() + b"\0"
+                                                                + template_bytes).hexdigest())
+
     def test_hash_ignores_key_order_and_approval(self):
         with tempfile.TemporaryDirectory() as tmp:
             fx = TaskFixture(tmp)
@@ -524,7 +556,7 @@ class ApproveTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             fx = TaskFixture(tmp, envelope=raw_envelope())
             self.assertEqual(self._approve(fx, "t1\n")[0], 0)
-            self.assertEqual(sorted(p.name for p in fx.task_dir.iterdir()), [HANDOFF, "state.toml"])
+            self.assertEqual(sorted(p.name for p in fx.task_dir.iterdir()), [".marina-run.lock", ".state.lock", HANDOFF, "state.toml"])
 
     def test_reapprove_reports_previous_hash(self):
         with tempfile.TemporaryDirectory() as tmp:

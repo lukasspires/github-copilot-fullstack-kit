@@ -13,6 +13,7 @@ import tempfile
 import unittest
 from contextlib import redirect_stdout
 from pathlib import Path
+from unittest import mock
 
 import scripts.state as st
 from scripts.state import __main__ as state_cli
@@ -382,6 +383,150 @@ class AddArgsClaudeOnlyTests(unittest.TestCase):
     def test_host_flag_removed(self):
         with self.assertRaises(SystemExit):
             state_cli.main(self.BASE + ["--host", "h"])
+
+
+class CliConfinementTests(unittest.TestCase):
+    """Plan stage 3: an explicit `--state` that aliases through a symlink is refused before any read/write.
+
+    `read_state`/`write_state`/`init_state` of the CLI are spies or stubs, so
+    even without the check nothing outside the temporary task is written.
+    """
+
+    ADD = ["--role", "node-backend", "--type", "implementação", "--edge", "inicia", "--predecessor", "0",
+           "--target", "/tmp/kit", "--git-diff-acknowledged", "--at", "2026-01-01T10:00:00+00:00"]
+
+    def setUp(self):
+        self.tmpdir = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmpdir.cleanup)
+        self.tmp = Path(self.tmpdir.name)
+        self.kit = self.tmp / "kit"
+        self.task_dir = self.kit / ".agent-state" / "demo-project" / "tasks" / "demo-task"
+        self.state_path = self.task_dir / "state.toml"
+        self.outside = self.tmp / "outside"
+        (self.outside / "tasks" / "demo-task").mkdir(parents=True)
+        st.write_state(self.outside / "tasks" / "demo-task" / "state.toml", _minimal_doc())
+        st.write_state(self.outside / "victim.toml", _minimal_doc())
+
+    def _snapshot(self) -> dict[str, bytes]:
+        return {str(p.relative_to(self.outside)): p.read_bytes() for p in self.outside.rglob("*") if p.is_file()}
+
+    def _main(self, argv: list[str]) -> tuple[int, str]:
+        err = io.StringIO()
+        with redirect_stdout(io.StringIO()), mock.patch("sys.stderr", err), \
+                mock.patch.object(state_cli.common, "list_manager_sessions", return_value=[]):
+            rc = state_cli.main(argv)
+        return rc, err.getvalue()
+
+    def _assert_refused(self, *commands: list[str]) -> None:
+        before = self._snapshot()
+        for argv in commands:
+            with self.subTest(argv=argv[0]), \
+                    mock.patch.object(state_cli, "read_state", wraps=st.read_state) as reader, \
+                    mock.patch.object(st, "write_state") as writer, \
+                    mock.patch.object(state_cli, "update_state") as updater, \
+                    mock.patch.object(state_cli, "create_state") as creator, \
+                    mock.patch.object(state_cli, "init_state", wraps=st.init_state) as initializer:
+                rc, err = self._main(argv)
+                self.assertEqual(rc, 2, err)
+                self.assertIn("error:", err)
+                self.assertNotIn("Traceback", err)
+                reader.assert_not_called()
+                writer.assert_not_called()
+                updater.assert_not_called()
+                creator.assert_not_called()
+                initializer.assert_not_called()
+        self.assertEqual(self._snapshot(), before)
+
+    def _commands(self) -> list[list[str]]:
+        state = str(self.state_path)
+        return [
+            ["add", "--state", state, *self.ADD],
+            ["set", "--state", state, "--nn", "1", "--to", "prepared"],
+            ["next-nn", "--state", state],
+        ]
+
+    def _init(self) -> list[str]:
+        return ["init", "--state", str(self.state_path), "--project", "demo-project", "--slug", "demo-task",
+                "--title", "Demo", "--kit-root", str(self.kit), "--target", "/tmp/kit"]
+
+    def test_symlinked_project(self):
+        (self.kit / ".agent-state").mkdir(parents=True)
+        (self.kit / ".agent-state" / "demo-project").symlink_to(self.outside)
+        self._assert_refused(*self._commands(), self._init())
+
+    def test_symlinked_tasks(self):
+        (self.kit / ".agent-state" / "demo-project").mkdir(parents=True)
+        (self.kit / ".agent-state" / "demo-project" / "tasks").symlink_to(self.outside / "tasks")
+        self._assert_refused(*self._commands(), self._init())
+
+    def test_symlinked_task(self):
+        self.task_dir.parent.mkdir(parents=True)
+        self.task_dir.symlink_to(self.outside / "tasks" / "demo-task")
+        self._assert_refused(*self._commands(), self._init())
+
+    def test_symlinked_state_file(self):
+        self.task_dir.mkdir(parents=True)
+        self.state_path.symlink_to(self.outside / "victim.toml")
+        self._assert_refused(*self._commands(), self._init())
+
+    def test_broken_symlinks_and_missing_final_file(self):
+        self.task_dir.parent.mkdir(parents=True)
+        self.task_dir.symlink_to(self.outside / "absent")
+        self._assert_refused(self._init(), ["next-nn", "--state", str(self.state_path)])
+        self.task_dir.unlink()
+        self.task_dir.mkdir()
+        self.state_path.symlink_to(self.outside / "absent-state.toml")
+        self._assert_refused(self._init())
+        self.assertFalse((self.outside / "absent-state.toml").exists())
+
+    def test_unmanaged_symlinked_state_file(self):
+        link = self.tmp / "scratch.toml"
+        link.symlink_to(self.outside / "victim.toml")
+        self._assert_refused(["add", "--state", str(link), *self.ADD], ["next-nn", "--state", str(link)])
+
+    def test_state_naming_another_task_is_refused(self):
+        self.task_dir.mkdir(parents=True)
+        other = _minimal_doc()
+        other.task.slug = "other-task"
+        st.write_state(self.state_path, other)
+        before = self.state_path.read_bytes()
+        rc, err = self._main(["add", "--state", str(self.state_path), *self.ADD])
+        self.assertEqual(rc, 2)
+        self.assertIn("other-task", err)
+        self.assertEqual(self.state_path.read_bytes(), before)
+
+    def test_managed_path_with_spaces_and_accents_works(self):
+        kit = self.tmp / "meu kit — ação"
+        task_dir = kit / ".agent-state" / "demo-project" / "tasks" / "demo-task"
+        task_dir.mkdir(parents=True)
+        state = task_dir / "state.toml"
+        rc, err = self._main(["init", "--state", str(state), "--project", "demo-project", "--slug", "demo-task",
+                              "--title", "Demo", "--kit-root", str(kit), "--target", "/tmp/kit"])
+        self.assertEqual(rc, 0, err)
+        rc, err = self._main(["add", "--state", str(state), *self.ADD])
+        self.assertEqual(rc, 0, err)
+        self.assertEqual(st.read_state(state).get_assignment(1).state, "reserved")
+
+    def test_managed_add_refuses_redirected_journal_or_assignment_metadata(self):
+        self.task_dir.mkdir(parents=True)
+        for journal, alias in (("other/checkpoint.md", None),
+                               (str(self.task_dir / "checkpoint.md"), "01-node-backend-handoff.md"),
+                               (str(self.task_dir / "checkpoint.md"), "01-node-backend-receipt.md")):
+            with self.subTest(journal=journal, alias=alias):
+                doc = _minimal_doc()
+                doc.task.journal = journal
+                st.write_state(self.state_path, doc)
+                if alias is not None:
+                    (self.task_dir / alias).symlink_to("unused")
+                try:
+                    with mock.patch.object(st, "write_state") as writer:
+                        rc, err = self._main(self._commands()[0])
+                        self.assertEqual(rc, 2, err)
+                        self.assertIn("canonical task location", err)
+                        writer.assert_not_called()
+                finally:
+                    if alias is not None:
+                        (self.task_dir / alias).unlink()
 
 
 if __name__ == "__main__":

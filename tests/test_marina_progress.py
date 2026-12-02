@@ -12,10 +12,12 @@ import json
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 import scripts.state as st
 from scripts.marina import envelope as env_mod
 from scripts.marina import progress as pg
+from scripts.marina import runner
 
 AT = datetime.datetime(2026, 10, 28, 21, 0, 0, tzinfo=datetime.timezone.utc)
 API, FRONT = "/abs/api", "/abs/front"
@@ -200,6 +202,25 @@ class IoAndActivityTests(unittest.TestCase):
         self.assertTrue(any("01-java-backend-receipt.md" in line for line in outputs), outputs)
         self.assertTrue(any("git-after-01.txt" in line for line in outputs), outputs)
 
+    def test_stage_io_does_not_follow_a_handoff_marker_link(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            task_dir = self._task_dir(tmp)
+            g = Graph()
+            nn = g.add("java-backend", "inicia", 0, "working")
+            handoff = Path(tmp) / g.doc.get_assignment(nn).handoff
+            handoff.symlink_to("stage-1-handoff-template.md")
+            slots, _ = pg.fill_slots(g.doc, make_env())
+            original = Path.is_file
+
+            def safe_is_file(path):
+                if path == handoff:
+                    raise AssertionError("unexpected marker file lookup")
+                return original(path)
+
+            with mock.patch.object(Path, "is_file", safe_is_file):
+                inputs, _ = pg.stage_io(g.doc, make_env(), slots[0], kit_root=Path(tmp), task_dir=task_dir)
+            self.assertIn("☐ handoff 01-java-backend-handoff.md", inputs)
+
     def test_stage_io_from_template_sections(self):
         template = TEMPLATE + "\n## Expected inputs\n\n- schema v2\n\n## Expected outputs\n\n- migration 0042\n"
         with tempfile.TemporaryDirectory() as tmp:
@@ -288,12 +309,80 @@ class ViewTests(unittest.TestCase):
                              sessions=sessions, pid_alive=lambda pid: False, projects_root=state_path.parent,
                              history_docs=[])
 
+    def test_view_uses_explicit_duration_stats_including_empty(self):
+        key = ("java-backend", "implementação")
+        docs = [history(*key, [1, 2, 3, 4, 5])]
+        with tempfile.TemporaryDirectory() as tmp:
+            state_path = self._fixture(tmp)
+            args = dict(kit_root=state_path.parents[4], now=AT, sessions=[], pid_alive=lambda pid: False,
+                        projects_root=state_path.parent, history_docs=docs)
+            self.assertEqual(pg.build_view(state_path, **args).stats, {key: pg.Stats(5, 180, 240)})
+            cached = {key: pg.Stats(10, 600, 900)}
+            self.assertEqual(pg.build_view(state_path, **args, stats=cached).stats, cached)
+            self.assertEqual(pg.build_view(state_path, **args, stats={}).stats, {})
+
+    def test_log_marks_an_overlong_line_and_drops_a_split_utf8_character(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            state_path = self._fixture(tmp)
+            log = state_path.parent / runner.LOG_NAME
+            line_suffix = "é" + "x" * (64 * 1024 - 1)
+            log.write_bytes(("old\n" + line_suffix).encode("utf-8"))
+            self.assertEqual(self._view(state_path).last_log, "…" + line_suffix[1:])
+
+    def test_log_recognizes_the_first_complete_line_when_its_boundary_fits(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            state_path = self._fixture(tmp)
+            log = state_path.parent / runner.LOG_NAME
+            suffix = b"ultima\n  " + b"d" * (64 * 1024 - len(b"ultima\n  \n")) + b"\n"
+            log.write_bytes(b"old\n" + suffix[:-2] + b"\n")
+            self.assertEqual(self._view(state_path).last_log, "ultima")
+
+            # The preceding byte falls outside the budget in both cases. A
+            # complete line and the suffix of a longer line look identical.
+            for prefix in (b"old\n", b"old "):
+                with self.subTest(prefix=prefix):
+                    log.write_bytes(prefix + suffix)
+                    self.assertEqual(self._view(state_path).last_log, "…ultima")
+
+    def test_log_omits_an_indented_fallback_at_the_left_edge(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            state_path = self._fixture(tmp)
+            log = state_path.parent / runner.LOG_NAME
+            for indent in (b" ", b"\t"):
+                with self.subTest(indent=indent):
+                    log.write_bytes(b"old\n" + indent + b"d" * (64 * 1024 - 2) + b"\n")
+                    self.assertEqual(self._view(state_path).last_log, "")
+
+    def test_log_is_empty_when_absent_empty_or_unreadable(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            state_path = self._fixture(tmp)
+            log = state_path.parent / runner.LOG_NAME
+            self.assertEqual(self._view(state_path).last_log, "")
+            for data in (b"", b"\xff", b"\n  detalhe\n"):
+                with self.subTest(data=data):
+                    log.write_bytes(data)
+                    self.assertEqual(self._view(state_path).last_log, "")
+
     def test_view_without_envelope(self):
         with tempfile.TemporaryDirectory() as tmp:
             view = self._view(self._fixture(tmp, envelope=False))
             lines = pg.render(view, 100)
         self.assertIn("envelope: nenhum", "\n".join(lines))
         self.assertEqual([a.nn for a in view.extra], [1, 2])
+
+    def test_unavailable_template_and_metadata_fall_back_without_reading_links(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            state_path = self._fixture(tmp)
+            template = state_path.parent / "stage-1-handoff-template.md"
+            template.unlink()
+            for path in (template, *(state_path.parent / name for name in
+                                     (runner.LOCK_NAME, runner.LOG_NAME, runner.JUDGE_LEDGER))):
+                path.symlink_to("unused")
+            with mock.patch.object(Path, "read_text", side_effect=AssertionError("unexpected text read")):
+                view = self._view(state_path)
+            self.assertIsNone(view.run_pid)
+            self.assertEqual((view.last_log, view.judge), ("", "0/1"))
+            self.assertTrue(view.io[0])
 
     def test_manual_task_shows_its_live_node(self):
         with tempfile.TemporaryDirectory() as tmp:

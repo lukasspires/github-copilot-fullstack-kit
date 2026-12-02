@@ -53,6 +53,24 @@ class UnknownWorkingSessionTests(unittest.TestCase):
                    "status": "idle"}
         self.assertEqual(_reasons(session), [])
 
+    def test_known_active_session_requires_a_valid_assignment_scope_after_closure(self):
+        doc = _doc()
+        node = st.add_assignment(doc, role="node-backend", type_="implementação", edge="inicia",
+                                 predecessor=0, targets=[TARGET], at=AT)
+        node.native.id = "abcdef01"
+        for status in ("prepared", "launched", "working", "finished", "receipt_received", "receipt_validated",
+                       "accepted"):
+            st.append_event(node, status, by="fixture", at=AT)
+        node.targets = []
+        result = gate.session_hits(
+            [doc], ["/tmp/other"], mode="writer", sessions=[{"id": node.native.id, "name": node.title,
+                                                            "state": "working", "status": "busy"}],
+            manager_error=None, coordinator=None,
+        )
+        self.assertFalse(result.allowed)
+        self.assertIn("/tasks/sessions-demo/state.toml", result.reasons[0])
+        self.assertIn("nn=1", result.reasons[0])
+
 
 SID = "0123abcd-0123-4567-89ab-0123456789ab"
 COORDINATOR = "registered"  # resolved per test by `_evaluate`, so a missing module fails tests, not the import

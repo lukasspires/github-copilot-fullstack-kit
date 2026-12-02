@@ -58,7 +58,52 @@ class Projects:
         return ul.detect(sid, self.root, local_tz=local_tz)
 
 
+class TranscriptTailTests(unittest.TestCase):
+    def test_tail_never_reads_more_than_256_kib_when_transcript_grows(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            p = Projects(tmp)
+            path = p.path()
+            boundary = 256 * 1024
+            path.write_bytes(b"early\n" + "é".encode("utf-8") + b"x" * (boundary - 1))
+            original_open = Path.open
+            with original_open(path, "rb") as handle:
+                reader = mock.MagicMock(wraps=handle)
+                reader.__enter__.return_value = reader
+
+                def read(*args):
+                    with original_open(path, "ab") as writer:
+                        writer.write(b"\nnext\n")
+                    return handle.read(*args)
+
+                reader.read.side_effect = read
+                with mock.patch.object(Path, "open", return_value=reader):
+                    tail = ul.transcript_tail(SID, p.root)
+            self.assertEqual(tail, "\ufffd" + "x" * (boundary - 1))
+
+
 class DetectFixtureTests(unittest.TestCase):
+    def test_detects_limit_appended_between_size_observation_and_read(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            p = Projects(tmp)
+            path = p.path()
+            path.write_bytes(b'{"type":"system"}\n')
+            appended = (FIXTURES / "limit-then-system.jsonl").read_bytes()
+            original_open = Path.open
+            with original_open(path, "rb", buffering=0) as handle:
+                reader = mock.MagicMock(wraps=handle)
+                reader.__enter__.return_value = reader
+
+                def read_after_append(size):
+                    with original_open(path, "ab") as writer:
+                        writer.write(appended)
+                    return handle.read(size)
+
+                reader.read.side_effect = read_after_append
+                with mock.patch.object(Path, "open", return_value=reader):
+                    limit = p.detect()
+            self.assertIsNotNone(limit)
+            self.assertEqual(limit.resets_at, NN09_RESETS)
+
     def test_limit_followed_by_system_and_cost_state(self):
         with tempfile.TemporaryDirectory() as tmp:
             p = Projects(tmp)

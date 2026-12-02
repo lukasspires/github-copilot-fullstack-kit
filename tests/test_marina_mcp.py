@@ -19,6 +19,7 @@ from pathlib import Path
 from unittest import mock
 
 import scripts.state as st
+from scripts.locks import RunLock
 from scripts.marina import envelope as env_mod
 from scripts.marina import coordinator, mcp_server, runner
 from scripts.marina.judge import JudgeAnswer
@@ -84,6 +85,8 @@ class Fixture:
         return self.launch_result
 
     def spawn(self, argv, cwd, log_path) -> int:
+        child_lock = RunLock.acquire(self.task_dir, recover=False, confirm_recover=None)
+        child_lock.release()
         self.spawns.append((list(argv), cwd, log_path))
         return 4321
 
@@ -103,6 +106,43 @@ class Fixture:
 
     def lock(self) -> None:
         (self.task_dir / runner.LOCK_NAME).write_text('{"pid": 99}', encoding="utf-8")
+
+
+class RefusedReaderTests(unittest.TestCase):
+    def test_envelope_tools_refuse_the_template_without_reading_it(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            fx = Fixture(tmp)
+            doc = st.read_state(fx.state_path)
+            template = fx.task_dir / "alias.md"
+            template.symlink_to("stage-1-handoff-template.md")
+            doc.envelope["stages"][0]["handoff"] = template.name
+            st.write_state(fx.state_path, doc)
+            server = fx.server()
+            with mock.patch.object(mcp_server.Server, "_register_coordinator"), \
+                    mock.patch.object(mcp_server, "update_state") as writer, \
+                    mock.patch.object(Path, "read_text", side_effect=AssertionError("unexpected text read")), \
+                    mock.patch.object(Path, "read_bytes", side_effect=AssertionError("unexpected bytes read")):
+                for tool, args in (("envelope_show", {}), ("envelope_draft", {"envelope": {
+                        **fx.raw, "stages": [{"role": ROLE, "handoff": template.name}],
+                }}), ("decision_preview", {})):
+                    with self.subTest(tool=tool):
+                        error, payload = call(server, tool, project="demo", task="t1", **args)
+                        self.assertFalse(error, payload)
+                        self.assertIsNone(payload.get("sha256"))
+                        self.assertIn("symlink", str(payload.get("errors", payload.get("reason", ""))))
+                        if tool == "envelope_draft":
+                            self.assertFalse(payload["written"])
+                writer.assert_not_called()
+
+    def test_task_status_reports_a_refused_log_without_reading_it(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            fx = Fixture(tmp)
+            (fx.task_dir / runner.LOG_NAME).symlink_to("unused")
+            with mock.patch.object(mcp_server.Server, "_register_coordinator"), \
+                    mock.patch.object(Path, "read_text", side_effect=AssertionError("unexpected text read")):
+                error, payload = call(fx.server(), "task_status", project="demo", task="t1")
+            self.assertTrue(error, payload)
+            self.assertIn("symlink", payload["error"])
 
 
 def launch_ok():
@@ -335,7 +375,7 @@ class ReadToolTests(unittest.TestCase):
             fx = Fixture(tmp)
             server = fx.server()
             call(server, "state_reserve", project="demo", task="t1", role=ROLE, type="implementação", edge="inicia",
-                 predecessor=0, targets=[str(fx.target)], allowlist=["Bash(true)"])
+                 predecessor=0, targets=[str(fx.target)], allowlist=["Bash(true)"], git_diff_acknowledged=True)
             error, payload = call(server, "handoff_validate", project="demo", task="t1", nn=1)
             self.assertTrue(error)
             self.assertFalse(payload["ok"])
@@ -435,13 +475,13 @@ class ActionToolTests(unittest.TestCase):
             fx = Fixture(tmp)
             error, payload = call(fx.server(), "state_reserve", project="demo", task="t1", role=ROLE,
                                   type="implementação", edge="inicia", predecessor=0, targets=[str(fx.target)],
-                                  allowlist=["Bash(true)"], note="manual")
+                                  allowlist=["Bash(true)"], note="manual", git_diff_acknowledged=True)
             self.assertFalse(error, payload)
             self.assertEqual(payload["nn"], 1)
             a = st.read_state(fx.state_path).get_assignment(1)
             self.assertEqual((a.state, a.events[0].by, a.events[0].note), ("reserved", "marina", "manual"))
             bad = call(fx.server(), "state_reserve", project="demo", task="t1", role=ROLE, type="x", edge="inicia",
-                       predecessor=0, targets=[str(fx.target)], allowlist=["Bash(true)"])
+                       predecessor=0, targets=[str(fx.target)], allowlist=["Bash(true)"], git_diff_acknowledged=True)
             self.assertTrue(bad[0])
 
     def test_launch_node_calls_injected_launch(self):
@@ -534,9 +574,12 @@ class ActionToolTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             fx = Fixture(tmp)
             self.assertTrue(call(fx.server(), "run_stop", project="demo", task="t1")[0])
-            fx.lock()
-            self.assertEqual(call(fx.server(), "run_stop", project="demo", task="t1"), (False, {"requested": True}))
-            self.assertTrue((fx.task_dir / runner.STOP_NAME).exists())
+            owner = RunLock.acquire(fx.task_dir, recover=False, confirm_recover=None)
+            try:
+                self.assertEqual(call(fx.server(), "run_stop", project="demo", task="t1"), (False, {"requested": True}))
+                self.assertEqual((fx.task_dir / runner.STOP_NAME).read_text().strip(), owner.run_id)
+            finally:
+                owner.release()
 
     def test_actions_refused_while_locked(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -555,7 +598,7 @@ class ActionToolTests(unittest.TestCase):
                 with self.subTest(tool=name):
                     error, payload = call(server, name, project="demo", task="t1", **arguments)
                     self.assertTrue(error)
-                    self.assertIn("marina run", payload["error"])
+                    self.assertIn(runner.LOCK_NAME, payload["error"])
             self.assertEqual(fx.state_path.read_bytes(), before)
             self.assertEqual((fx.launches, fx.spawns), ([], []))
 
@@ -609,6 +652,151 @@ class ConfigurationTests(unittest.TestCase):
         responses = [json.loads(line) for line in proc.stdout.splitlines()]
         self.assertEqual([r["id"] for r in responses], [1, 2])
         self.assertEqual(len(responses[1]["result"]["tools"]), len(READ_TOOLS | ACTION_TOOLS))
+
+
+class ConfinementTests(unittest.TestCase):
+    """Plan stage 3: every tool resolves the canonical task directory before any read or write.
+
+    The task lives in `outside/` and the kit reaches it through a symlink at
+    one level. `update_state`, `read_state` and `spawn` are stubs or spies, and
+    files the server would create point into a missing directory, so even
+    without the check nothing outside the temporary task is written.
+    """
+
+    def _world(self, tmp: str, level: str) -> tuple[Fixture, Path]:
+        fx = Fixture(tmp)
+        outside = Path(tmp) / "outside"
+        outside.mkdir()
+        if level == "project":
+            moved, link = outside / "demo", fx.kit / ".agent-state" / "demo"
+        elif level == "tasks":
+            moved, link = outside / "tasks", fx.kit / ".agent-state" / "demo" / "tasks"
+        elif level == "task":
+            moved, link = outside / "t1", fx.task_dir
+        else:
+            moved, link = outside / "state.toml", fx.state_path
+        link.rename(moved)
+        link.symlink_to(moved)
+        return fx, outside
+
+    @staticmethod
+    def _snapshot(root: Path) -> dict[str, bytes]:
+        return {str(p.relative_to(root)): p.read_bytes() for p in root.rglob("*") if p.is_file()}
+
+    def test_state_reserve_through_a_symlink_is_refused_without_reading_or_writing(self):
+        for level in ("project", "tasks", "task", "state"):
+            with self.subTest(level=level), tempfile.TemporaryDirectory() as tmp:
+                fx, outside = self._world(tmp, level)
+                fx.environ = {"CLAUDE_CODE_AGENT": "marina", "CLAUDE_CODE_SESSION_ID": COORD_SID}
+                before = self._snapshot(outside)
+                with mock.patch.object(mcp_server, "read_state", wraps=st.read_state) as reader, \
+                        mock.patch.object(mcp_server, "update_state") as writer, \
+                        mock.patch.object(mcp_server.coordinator, "register") as register:
+                    error, payload = call(fx.server(), "state_reserve", project="demo", task="t1", role=ROLE,
+                                          type="implementação", edge="inicia", predecessor=0,
+                                          targets=[str(fx.target)], allowlist=["Bash(true)"])
+                self.assertTrue(error)
+                self.assertIn("symlink", payload["error"])
+                reader.assert_not_called()
+                writer.assert_not_called()
+                # Registration never precedes the perimeter check.
+                register.assert_not_called()
+                self.assertEqual(self._snapshot(outside), before)
+
+    def test_state_reserve_refuses_a_journal_outside_the_task(self):
+        """`add_assignment` derives new handoff/receipt paths from the journal's directory."""
+
+        with tempfile.TemporaryDirectory() as tmp:
+            fx = Fixture(tmp)
+            doc = st.read_state(fx.state_path)
+            doc.task.journal = "../outside/checkpoint.md"
+            st.write_state(fx.state_path, doc)
+            before = fx.state_path.read_bytes()
+            error, payload = call(fx.server(), "state_reserve", project="demo", task="t1", role=ROLE,
+                                  type="implementação", edge="inicia", predecessor=0, targets=[str(fx.target)],
+                                  allowlist=["Bash(true)"])
+            self.assertTrue(error)
+            self.assertIn("journal path is outside", payload["error"])
+            self.assertEqual(fx.state_path.read_bytes(), before)
+
+    def test_read_tools_refuse_a_symlinked_task_too(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            fx, _ = self._world(tmp, "task")
+            for tool in ("task_status", "next_nn", "envelope_show"):
+                with self.subTest(tool=tool), mock.patch.object(mcp_server, "read_state") as reader:
+                    error, payload = call(fx.server(), tool, project="demo", task="t1")
+                    self.assertTrue(error)
+                    self.assertIn("symlink", payload["error"])
+                    reader.assert_not_called()
+
+    def test_broken_symlinked_state_is_refused(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            fx = Fixture(tmp)
+            fx.state_path.unlink()
+            fx.state_path.symlink_to(Path(tmp) / "outside" / "absent.toml")
+            with mock.patch.object(mcp_server, "update_state") as writer:
+                error, payload = call(fx.server(), "envelope_draft", project="demo", task="t1", envelope=fx.raw)
+            self.assertTrue(error)
+            self.assertIn("symlink", payload["error"])
+            writer.assert_not_called()
+
+    def test_coordinator_registration_refuses_a_symlinked_project_directory(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            fx, outside = self._world(tmp, "project")
+            env = {"CLAUDE_CODE_AGENT": "marina", "CLAUDE_CODE_SESSION_ID": COORD_SID}
+            with mock.patch.object(coordinator.tempfile, "mkstemp", side_effect=AssertionError("write attempted")):
+                written = coordinator.register(fx.kit, "demo", env=env, ppid=4321)
+            self.assertFalse(written)
+            self.assertFalse((outside / "demo" / coordinator.FILE_NAME).exists())
+            self.assertIsNone(coordinator.load(fx.kit, "demo"))
+
+    def test_coordinator_registration_refuses_a_symlinked_coordinator_file(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            fx = Fixture(tmp)
+            outside = Path(tmp) / "outside"
+            outside.mkdir()
+            (outside / "c.toml").write_text(f'session_id = "{COORD_SID}"\npid = 4321\nat = 2026-10-27T01:00:00Z\n',
+                                            encoding="utf-8")
+            link = fx.kit / ".agent-state" / "demo" / coordinator.FILE_NAME
+            link.symlink_to(outside / "c.toml")
+            self.assertIsNone(coordinator.load(fx.kit, "demo"))
+            env = {"CLAUDE_CODE_AGENT": "marina", "CLAUDE_CODE_SESSION_ID": COORD_SID}
+            with mock.patch.object(coordinator.tempfile, "mkstemp", side_effect=AssertionError("write attempted")):
+                self.assertFalse(coordinator.register(fx.kit, "demo", env=env, ppid=999))
+            self.assertTrue(link.is_symlink())
+
+    def test_run_start_refuses_a_symlinked_log(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            fx = Fixture(tmp)
+            (fx.task_dir / runner.LOG_NAME).symlink_to(Path(tmp) / "outside" / "absent" / "run.log")
+            error, payload = call(fx.server(), "run_start", project="demo", task="t1", interval=5,
+                                  max_duration="1h")
+            self.assertTrue(error)
+            self.assertIn(runner.LOG_NAME, payload["error"])
+            self.assertEqual(fx.spawns, [])
+
+    def test_run_stop_refuses_a_symlinked_stop_file(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            fx = Fixture(tmp)
+            fx.lock()
+            stop = fx.task_dir / runner.STOP_NAME
+            stop.symlink_to(Path(tmp) / "outside" / "absent" / "stop")
+            error, payload = call(fx.server(), "run_stop", project="demo", task="t1")
+            self.assertTrue(error)
+            self.assertIn(runner.STOP_NAME, payload["error"])
+            self.assertTrue(stop.is_symlink())
+
+    def test_path_with_spaces_and_accents_works(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            spaced = Path(tmp) / "meu kit — ação"
+            spaced.mkdir()
+            fx = Fixture(str(spaced))
+            error, payload = call(fx.server(), "state_reserve", project="demo", task="t1", role=ROLE,
+                                  type="implementação", edge="inicia", predecessor=0, targets=[str(fx.target)],
+                                  allowlist=["Bash(true)"], git_diff_acknowledged=True)
+            self.assertFalse(error, payload)
+            self.assertEqual(payload["nn"], 1)
+            self.assertEqual(st.read_state(fx.state_path).get_assignment(1).state, "reserved")
 
 
 if __name__ == "__main__":

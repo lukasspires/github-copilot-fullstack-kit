@@ -22,17 +22,20 @@ Minimum tested Claude CLI version: 2.1.311.
 
 from __future__ import annotations
 
+import codecs
 import dataclasses
 import datetime
 import json
 import math
+import os
 from pathlib import Path
-from typing import Callable
+from typing import BinaryIO, Callable
 
-from scripts import common, status_claude
+from scripts import common, status_claude, task_paths
 from scripts.marina import decide as decide_mod
 from scripts.marina import envelope as env_mod
-from scripts.marina import handoff_gen, runner, usage_limit
+from scripts.marina import handoff_gen, run_files, usage_limit
+from scripts.locks import RunHolder, RunLock
 from scripts.state import Assignment, StateDoc, StateError, effective_edge, read_state, replaced_node
 from scripts.state.model import TERMINAL_STATES
 
@@ -40,6 +43,9 @@ MIN_SAMPLES = 5
 RUNNING_STATES = ("prepared", "launched", "uncertain", "working", "waiting_approval")
 _AFTER_RUN = ("finished", "receipt_received", "receipt_validated")
 _ACTIVITY_KEYS = ("command", "file_path", "pattern", "path", "url", "description")
+_LOG_TAIL = 64 * 1024
+_LEDGER_CHUNK = 64 * 1024
+_LINE_BREAKS = "\n\r\v\f\x1c\x1d\x1e\x85\u2028\u2029"
 
 
 @dataclasses.dataclass(frozen=True)
@@ -95,6 +101,7 @@ class View:
     pre_envelope: list[Assignment] = dataclasses.field(default_factory=list)
     # limite-uso stage 2: when a live run waits to reopen the current node (resets_at + margin).
     usage_wait_until: datetime.datetime | None = None
+    run_id: str | None = None
 
 
 # --------------------------------------------------------------------------
@@ -259,8 +266,11 @@ def _lines(body: str) -> list[str]:
     return out
 
 
-def _mark(kit_root: Path, relative: str) -> str:
-    return "✔" if (kit_root / relative).is_file() else "☐"
+def _mark(path: Path, *, task_dir: Path) -> str:
+    try:
+        return "✔" if task_paths.validate_task_file(path, task_dir=task_dir).is_file() else "☐"
+    except (task_paths.TaskPathError, OSError):
+        return "☐"
 
 
 def stage_io(doc: StateDoc, env: env_mod.Envelope, slot: Slot, *, kit_root: Path,
@@ -268,8 +278,9 @@ def stage_io(doc: StateDoc, env: env_mod.Envelope, slot: Slot, *, kit_root: Path
     """Expected inputs and outputs of `slot`, from its stage template or defaults."""
 
     try:
-        template = (task_dir / env.stages[slot.stage - 1].handoff).read_text(encoding="utf-8")
-    except (OSError, IndexError):
+        path = env_mod.template_path(env.stages[slot.stage - 1].handoff, task_dir=task_dir)
+        template = path.read_text(encoding="utf-8")
+    except (OSError, task_paths.TaskPathError, UnicodeError, IndexError):
         template = ""
     if slot.kind in ("writer", "correction"):
         declared_in = _lines(handoff_gen._body(template, "Expected inputs"))
@@ -278,19 +289,20 @@ def stage_io(doc: StateDoc, env: env_mod.Envelope, slot: Slot, *, kit_root: Path
         declared_in = declared_out = []
     node = slot.node
     nn = f"{node.nn:02d}" if node is not None else "NN"
-    handoff = node.handoff if node is not None else f"{nn}-{slot.role}-handoff.md"
-    receipt = node.receipt if node is not None else f"{nn}-{slot.role}-receipt.md"
+    handoff = kit_root / node.handoff if node is not None else task_dir / f"{nn}-{slot.role}-handoff.md"
+    receipt = kit_root / node.receipt if node is not None else task_dir / f"{nn}-{slot.role}-receipt.md"
     pred = None
     if node is not None and node.predecessor:
         try:
             pred = doc.get_assignment(node.predecessor)
         except (KeyError, StateError):
             pred = None
-    inputs = declared_in or [f"{_mark(kit_root, handoff)} handoff {Path(handoff).name}"]
+    inputs = declared_in or [f"{_mark(handoff, task_dir=task_dir)} handoff {handoff.name}"]
     if not declared_in:
         if pred is not None:
             verdict = pred.receipt_summary.verdict if pred.receipt_summary is not None else ""
-            inputs.append(f"{_mark(kit_root, pred.receipt)} receipt {Path(pred.receipt).name} {verdict}".rstrip())
+            pred_receipt = kit_root / pred.receipt
+            inputs.append(f"{_mark(pred_receipt, task_dir=task_dir)} receipt {pred_receipt.name} {verdict}".rstrip())
         elif slot.kind != "writer" or slot.stage > 1:
             inputs.append("☐ receipt do predecessor")
         if slot.kind in ("writer", "correction"):
@@ -305,11 +317,11 @@ def stage_io(doc: StateDoc, env: env_mod.Envelope, slot: Slot, *, kit_root: Path
     outputs: list[str] = []
     if slot.kind in ("writer", "correction"):
         outputs += _lines(handoff_gen._body(template, "Write scope"))
-        outputs.append(f"{_mark(kit_root, receipt)} receipt {Path(receipt).name} (receipt-lint)")
+        outputs.append(f"{_mark(receipt, task_dir=task_dir)} receipt {receipt.name} (receipt-lint)")
         outputs.append("checks do handoff verdes")
         outputs.append(f"☐ git-after-{nn}.txt (gerado pelo run)")
     else:
-        outputs.append(f"{_mark(kit_root, receipt)} receipt {Path(receipt).name} com verdict")
+        outputs.append(f"{_mark(receipt, task_dir=task_dir)} receipt {receipt.name} com verdict")
     return inputs, outputs
 
 
@@ -355,32 +367,96 @@ def last_activity(session_id: str, projects_root: Path) -> tuple[str, datetime.d
 # --------------------------------------------------------------------------
 
 
-def _lock(task_dir: Path) -> tuple[int | None, datetime.datetime | None]:
+def _lock(task_dir: Path, *, pid_alive: Callable[[int], bool]) -> RunHolder:
     try:
-        info = json.loads((task_dir / runner.LOCK_NAME).read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        return None, None
-    if not isinstance(info, dict):
-        return None, None
-    pid = info.get("pid") if isinstance(info.get("pid"), int) else None
-    return pid, _parse_timestamp(info.get("started_at"))
+        return RunLock.holder(task_dir, pid_alive=pid_alive)
+    except (OSError, task_paths.TaskPathError):
+        return RunHolder(None, None, None, False)
 
 
 def _last_log(task_dir: Path) -> str:
     try:
-        text = (task_dir / runner.LOG_NAME).read_text(encoding="utf-8")
-    except OSError:
+        path = run_files.task_file(task_dir, run_files.LOG_NAME)
+        with path.open("rb", buffering=0) as file:
+            size = file.seek(0, os.SEEK_END)
+            start = max(size - _LOG_TAIL, 0)
+            file.seek(start)
+            tail = file.read(min(size, _LOG_TAIL))
+        head = 0
+        if start:
+            # The left edge can begin in the middle of a UTF-8 character.
+            while head < min(3, len(tail)) and tail[head] & 0xC0 == 0x80:
+                head += 1
+        lines = tail[head:].decode("utf-8").splitlines()
+    except (OSError, task_paths.TaskPathError, UnicodeError):
         return ""
-    lines = [line for line in text.splitlines() if line and not line.startswith(" ")]
-    return lines[-1] if lines else ""
+    for index in range(len(lines) - 1, -1, -1):
+        line = lines[index]
+        if line and not line.startswith((" ", "\t")):
+            # On a shifted window, only the first line has an unseen
+            # predecessor byte. Mark that uncertain fallback as truncated.
+            return "…" + line if start and index == 0 else line
+    return ""
 
 
-def _judge(task_dir: Path, env: env_mod.Envelope | None) -> str:
-    try:
-        used = sum(1 for line in (task_dir / runner.JUDGE_LEDGER).read_text(encoding="utf-8").splitlines()
-                   if line.strip())
-    except OSError:
-        used = 0
+@dataclasses.dataclass(frozen=True)
+class _LedgerSnapshot:
+    identity: tuple[Path, int, int]
+    mtime_ns: int
+    offset: int = 0
+    complete: int = 0
+    partial: bool = False
+    pending: bytes = b""
+
+
+class _LedgerCounter:
+    """Informational line count over appended bytes, including a nonblank last line."""
+
+    def __init__(self) -> None:
+        self.snapshot: _LedgerSnapshot | None = None
+
+    def count(self, task_dir: Path) -> int:
+        try:
+            path = run_files.task_file(task_dir, run_files.JUDGE_LEDGER)
+            with path.open("rb", buffering=0) as file:
+                stat = os.fstat(file.fileno())
+                identity = (path, stat.st_dev, stat.st_ino)
+                prior = self.snapshot
+                if (prior is None or prior.identity != identity or stat.st_size < prior.offset
+                        or (stat.st_size == prior.offset and stat.st_mtime_ns != prior.mtime_ns)):
+                    prior = _LedgerSnapshot(identity, stat.st_mtime_ns)
+                if stat.st_size == prior.offset:
+                    self.snapshot = prior
+                else:
+                    self.snapshot = self._read(file, prior, stat)
+        except (OSError, task_paths.TaskPathError, UnicodeError):
+            self.snapshot = None
+            return 0
+        # A split UTF-8 character is unreadable today and can be completed by the next append.
+        return 0 if self.snapshot.pending else self.snapshot.complete + self.snapshot.partial
+
+    @staticmethod
+    def _read(file: BinaryIO, prior: _LedgerSnapshot, stat: os.stat_result) -> _LedgerSnapshot:
+        decoder = codecs.getincrementaldecoder("utf-8")()
+        decoder.setstate((prior.pending, 0))
+        offset, complete, partial = prior.offset, prior.complete, prior.partial
+        file.seek(offset)
+        while offset < stat.st_size:
+            chunk = file.read(min(stat.st_size - offset, _LEDGER_CHUNK))
+            if not chunk:
+                raise OSError("judge ledger changed during the read")
+            offset += len(chunk)
+            for line in decoder.decode(chunk).splitlines(keepends=True):
+                partial = partial or bool(line.strip())
+                if line[-1] in _LINE_BREAKS:
+                    complete += partial
+                    partial = False
+        pending, _ = decoder.getstate()
+        return _LedgerSnapshot(prior.identity, stat.st_mtime_ns, offset, complete, partial, pending)
+
+
+def _judge(task_dir: Path, env: env_mod.Envelope | None, *, ledger: _LedgerCounter | None = None) -> str:
+    used = (ledger if ledger is not None else _LedgerCounter()).count(task_dir)
     return f"{used}/{env.judge_max_calls}" if env is not None else str(used)
 
 
@@ -401,12 +477,15 @@ def build_view(
     pid_alive: Callable[[int], bool],
     projects_root: Path,
     history_docs: list[StateDoc],
+    stats: dict[tuple[str, str], Stats] | None = None,
+    read_doc: Callable[[Path], StateDoc] | None = None,
+    ledger: _LedgerCounter | None = None,
 ) -> View:
     """Everything `render` shows; `sessions=None` means the manager is unavailable."""
 
-    state_path, kit_root = Path(state_path), Path(kit_root)
+    state_path, kit_root = task_paths.validate_explicit_state(state_path), Path(kit_root)
     task_dir = state_path.parent
-    doc = read_state(state_path)
+    doc = (read_state if read_doc is None else read_doc)(state_path)
     env: env_mod.Envelope | None = None
     try:
         env = env_mod.envelope_from_doc(doc)
@@ -426,8 +505,10 @@ def build_view(
         pre_envelope = decide_mod.pre_envelope_prefix(doc)
     else:
         slots, extra = [], sorted(doc.assignments, key=lambda a: a.nn)
-    pid, started = _lock(task_dir)
-    alive = pid is not None and pid_alive(pid)
+    holder = _lock(task_dir, pid_alive=pid_alive)
+    pid = holder.pid
+    started = _parse_timestamp(holder.started_at)
+    alive = pid is not None and holder.live
     deadline = None
     if env is not None and started is not None:
         try:
@@ -459,7 +540,8 @@ def build_view(
     if waits and alive and latest is not None and latest.state in ("receipt_missing", "receipt_invalid"):
         limit = decide_mod.recorded_usage_limit(latest)
         usage_wait_until = decide_mod.reopen_ready_at(limit) if limit is not None else None
-    stats = duration_stats(history_docs)
+    if stats is None:
+        stats = duration_stats(history_docs)
     io: tuple[list[str], list[str]] = ([], [])
     if env is not None and current is not None:
         io = stage_io(doc, env, current, kit_root=kit_root, task_dir=task_dir)
@@ -468,7 +550,8 @@ def build_view(
         run_alive=alive, run_started=started, deadline=deadline, slots=slots, extra=extra,
         counts=counts(slots), estimate=estimate(slots, stats, now), stats=stats, current=current,
         current_is_next=is_next, live=live, manager_note=manager_note, activity=activity, last_log=_last_log(task_dir),
-        io=io, judge=_judge(task_dir, env), pre_envelope=pre_envelope, usage_wait_until=usage_wait_until,
+        io=io, judge=_judge(task_dir, env, ledger=ledger), pre_envelope=pre_envelope, usage_wait_until=usage_wait_until,
+        run_id=holder.run_id if alive else None,
     )
 
 

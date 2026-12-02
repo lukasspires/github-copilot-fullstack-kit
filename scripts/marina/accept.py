@@ -5,38 +5,46 @@ to record its end. `accept_node` does, for that one node, what the run's
 loop does after the session ends, reusing its rules:
 
 1. for a writer without `git-after-NN.txt`, write it with `git_snapshot` of
-   each target (`runner.git_after_text`, the run's own rule), before any
+   each target (`run_files.git_after_text`, the run's own rule), before any
    transition;
 2. `finished` (when the node is still `launched`/`working`/`waiting_approval`);
 3. `receipt_received`, or `receipt_missing` when the receipt is absent;
 4. `receipt_lint.lint_file`: `receipt_invalid` with the first error as the
    note, or `receipt_validated` with the `receipt_summary`;
-5. the closed state from `decide.closed_state(summary.status)`.
+5. the closed state from `closing.plan_close`.
 
 Each step resumes from the state the node is in. Events use
 `by = "marina-accept"` through `append_event` (so `G2_TRANSITIONS` is
-enforced) and `write_state`.
+enforced) and `update_state`.
 
 It refuses, writing nothing, when the node does not exist or is not
 launched yet, when a `marina run` holds a live lock on the task, or, for a
 node still in a session state, unless the native manager shows exactly one
-session for its `native.id` and classifies it `finished` (like the run's
-own observation): an empty `native.id`, no match, more than one match, a
-session still working or waiting for approval, an `unknown` session or an
+session for its `native.id` and `status_claude.observed_state` reads it as
+`finished` (the run's own rule): an empty `native.id`, no match, more than
+one match, a session still working or waiting for approval, an `unknown`
+session, an idle end of turn on a node still `launched` inside
+`LAUNCH_IDLE_GRACE` (or without a usable launch timestamp) or an
 unavailable manager all refuse. A node already past `finished` is not
 re-checked against the manager. A node on `native.platform = "unavailable"`
 (main-session fallback) is accepted without consulting the manager. A node
 already in a terminal state is left alone: no transition, no refusal, so a
 second run is harmless.
 
-It holds no lock of its own: it refuses a live run lock, but must not run
-while a `marina run` of the same task may start.
+Acceptance holds the task execution lock while it collects evidence and
+records the plan.
 
 When the node ends `receipt_missing` or `receipt_invalid`, it looks for a
 usage limit in the session transcript like the run does (`usage_limit.detect`,
 through the manager item for `native.id`; best effort, never a refusal),
 records the same note (`usage_limit.with_note`) and returns it in
 `AcceptResult.usage_limit` for the CLI to show.
+
+Plan stage 3: it refuses, reading nothing, a state path that is not the
+canonical task's (scripts/task_paths.py), and, writing nothing, a journal,
+handoff, receipt, lock or `git-after` that is not a direct, non-symlinked
+file of that task directory; the receipt and handoff it lints are the
+task's own files, never a destination taken from the state payload.
 
 Every check that can fail (manager, Git snapshot, receipt lint, the
 `git-after` write) runs before the first `state.toml` write. It never answers a native approval and writes only inside
@@ -51,19 +59,20 @@ from __future__ import annotations
 import dataclasses
 import datetime
 from pathlib import Path
-from typing import Callable
+from typing import TYPE_CHECKING, Callable
 
-from scripts import common, receipt_lint, status_claude
+from scripts import common, handoff_sync, receipt_lint, status_claude, task_paths
 from scripts.marina import envelope as env_mod
-from scripts.marina import runner, usage_limit
-from scripts.marina.decide import closed_state
-from scripts.state import TERMINAL_STATES, Assignment, ReceiptSummary, StateError, append_event, read_state, write_state
+from scripts.marina import closing, run_files, usage_limit
+from scripts.locks import RUN_LOCK_NAME, LockUnavailable, atomic_write_text, run_guard
+from scripts.state import TERMINAL_STATES, Assignment, StateError, append_event, read_state, update_state
 from scripts.state.model import mode_for_role
 
+if TYPE_CHECKING:
+    from scripts.marina import runner
+
 BY = "marina-accept"
-_SESSION_STATES = ("launched", "working", "waiting_approval")
-_ACCEPTABLE = (*_SESSION_STATES, "finished", "receipt_received", "receipt_validated")
-_STILL_WORKING = ("working", "waiting_approval")
+_ACCEPTABLE = (*closing.SESSION_STATES, *closing.RECEIPT_STATES)
 
 
 @dataclasses.dataclass
@@ -90,30 +99,20 @@ def deps_from_runner(deps: runner.RunnerDeps) -> AcceptDeps:
                       pid_alive=deps.pid_alive, projects_root=deps.projects_root)
 
 
-def _session_refusal(a: Assignment, deps: AcceptDeps) -> tuple[str | None, dict | None]:
-    """(None, session) only when the manager shows exactly one session for `native.id`, finished.
+def _session_match(a: Assignment, deps: AcceptDeps) -> tuple[str | None, dict | None]:
+    """Collect the manager item for `native.id` or explain why it is unavailable."""
 
-    Mirrors `runner._observe`, which records `finished` only on a single match.
-    """
-
-    if a.native.platform == "unavailable":
+    if a.native.platform == "unavailable" or not a.native.id:
         return None, None
-    if not a.native.id:
-        return "native id is empty", None
     try:
         sessions = deps.list_sessions()
         matches = status_claude.find_task_sessions(sessions, native_id=a.native.id)
-        classes = [status_claude.classify_session(s) for s in matches]
     except (common.ManagerUnavailable, common.ManagerSchemaError) as exc:
         return f"native manager unavailable: {exc}", None
-    if not classes:
+    if not matches:
         return "session not found in manager", None
-    if len(classes) > 1:
+    if len(matches) > 1:
         return "more than one session matches", None
-    if classes[0] in _STILL_WORKING:
-        return "session still working", None
-    if classes[0] != "finished":
-        return "session state unknown", None
     return None, matches[0]
 
 
@@ -144,79 +143,101 @@ def accept_node(state_path: Path, nn: int, *, kit_root: Path, deps: AcceptDeps) 
     """Close node `nn` of the task at `state_path`, as `marina run` would."""
 
     state_path, kit_root = Path(state_path), Path(kit_root)
+    # Confinement (plan stage 3) precedes every read and write of the task.
+    try:
+        task_dir = task_paths.task_dir_for_state(state_path, kit_root=kit_root)
+    except task_paths.TaskPathError as exc:
+        return AcceptResult([], "", f"task path refused: {exc}")
+    try:
+        with run_guard(task_dir, pid_alive=deps.pid_alive):
+            return _accept_locked(state_path, nn, kit_root=kit_root, task_dir=task_dir, deps=deps)
+    except LockUnavailable as exc:
+        return AcceptResult([], "", str(exc))
+
+
+def _accept_locked(state_path, nn, *, kit_root, task_dir, deps):
     doc = read_state(state_path)
     try:
         a = doc.get_assignment(nn)
     except StateError:
         return AcceptResult([], "", f"nn={nn} does not exist")
     state = a.state
-    if state in TERMINAL_STATES:
-        return AcceptResult([], state, None)
     if state not in _ACCEPTABLE:
-        return AcceptResult([], state, f"nn={nn} is {state}; nothing to accept before launch")
-    pid = runner.live_lock_pid(state_path.parent, pid_alive=deps.pid_alive)
-    if pid is not None:
-        return AcceptResult([], state, f"marina run is active (pid {pid})")
+        plan = closing.plan_close(a, observed=None, session=None, receipt_exists=None, lint=None,
+                                  usage_limit=None, now=doc.task.updated_at)
+        return AcceptResult([], state, plan.refusal)
+    try:
+        handoff_sync.validate_task_paths(state_path, doc, a, kit_root)
+        run_files.task_file(task_dir, RUN_LOCK_NAME)
+        path = task_paths.validate_task_file(run_files.git_after_path(task_dir, nn), task_dir=task_dir)
+    except (handoff_sync.HandoffError, task_paths.TaskPathError) as exc:
+        return AcceptResult([], state, f"task path refused: {exc}")
+    # The validated canonical files, never a destination built from the state payload.
+    receipt = task_dir / Path(a.receipt).name
+    handoff = task_dir / Path(a.handoff).name
     # A node past `finished` already had its session observed; only a node
     # still in a session state needs the manager to confirm it ended.
-    refused, session = _session_refusal(a, deps) if state in _SESSION_STATES else (None, None)
-    if refused:
-        return AcceptResult([], state, refused)
+    now, session = doc.task.updated_at, None
+    if state in closing.SESSION_STATES:
+        refused, session = _session_match(a, deps)
+        if refused:
+            return AcceptResult([], state, refused)
+        if session is not None:
+            now = deps.now()
+        plan = closing.plan_close(a, observed=None, session=session, receipt_exists=None, lint=None,
+                                  usage_limit=None, now=now)
+        if plan.refusal:
+            return AcceptResult([], state, plan.refusal)
 
     # Everything that can fail runs before the first write.
     git_after: str | None = None
-    path = runner.git_after_path(state_path.parent, nn)
     if mode_for_role(a.role) == "writer" and not path.exists():
         try:
-            git_after = runner.git_after_text(a, env_mod.envelope_from_doc(doc), deps.git_snapshot)
+            git_after = run_files.git_after_text(a, env_mod.envelope_from_doc(doc), deps.git_snapshot)
         except Exception as exc:  # noqa: BLE001 — any snapshot failure refuses before writing
             return AcceptResult([], state, f"git-after not written: {exc}")
-    receipt = kit_root / a.receipt
-    # (state, note, receipt_summary to record with it)
-    plan: list[tuple[str, str, ReceiptSummary | None]] = []
-    if state in _SESSION_STATES:
-        plan.append(("finished", "", None))
-    summary = a.receipt_summary
+    receipt_exists = lint = None
     limit: usage_limit.UsageLimit | None = None
-    lint = state == "receipt_received"
-    if state in (*_SESSION_STATES, "finished"):
-        lint = receipt.is_file()
-        if not lint:
-            limit = _detect_usage_limit(a, session, deps)
-        plan.append(("receipt_received" if lint else "receipt_missing", usage_limit.with_note("", limit), None))
-        summary = None
-    if lint:
+    if state in (*closing.SESSION_STATES, "finished"):
+        receipt_exists = receipt.is_file()
+    if receipt_exists or state == "receipt_received":
         try:
-            errors, summary = receipt_lint.lint_file(receipt, role=a.role, handoff=kit_root / a.handoff)
+            lint = receipt_lint.lint_file(receipt, role=a.role, handoff=handoff)
         except OSError as exc:
             return AcceptResult([], state, f"cannot lint the receipt: {exc}")
-        if errors:
-            limit = _detect_usage_limit(a, session, deps)
-            plan.append(("receipt_invalid", usage_limit.with_note(errors[0], limit), None))
-            summary = None
-        else:
-            plan.append(("receipt_validated", "", summary))
-    if summary is not None:
-        plan.append((closed_state(summary.status), "", None))
-    elif state == "receipt_validated":
-        return AcceptResult([], state, f"nn={nn} is receipt_validated without a receipt_summary")
+    if receipt_exists is False or (lint is not None and lint[0]):
+        limit = _detect_usage_limit(a, session, deps)
+    plan = closing.plan_close(a, observed=None, session=session, receipt_exists=receipt_exists,
+                              lint=lint, usage_limit=limit, now=now)
+    if plan.refusal:
+        return AcceptResult([], state, plan.refusal)
+    times = [deps.now() for _ in plan.steps]
 
-    # `git-after` is written before the first transition (`finished`, or the
-    # first one past it), so a failed write leaves `state.toml` untouched.
-    if git_after is not None:
-        try:
-            path.write_text(git_after, encoding="utf-8")
-        except OSError as exc:
-            return AcceptResult([], state, f"git-after not written: {exc}")
-    transitions: list[str] = []
-    for to, note, validated in plan:
-        doc = read_state(state_path)
-        current = doc.get_assignment(nn)
-        if validated is not None:
-            current.receipt_summary = validated
-        at = deps.now()
-        append_event(current, to, by=BY, note=note, at=at)
-        doc.task.updated_at = at
-        write_state(state_path, doc)
-        transitions.append(to)
-    return AcceptResult(transitions, transitions[-1], None, limit)
+    def commit(fresh):
+        current = fresh.get_assignment(nn)
+        if fresh.task.created_at == doc.task.created_at and current.state in TERMINAL_STATES:
+            return AcceptResult([], current.state, None)
+        if fresh.task.created_at != doc.task.created_at or current != a or fresh.envelope != doc.envelope:
+            return AcceptResult([], current.state, f"nn={nn} changed during acceptance; retry from current state")
+        handoff_sync.validate_task_paths(state_path, fresh, current, kit_root)
+        # Preserve another publisher's snapshot, and never publish a transition without one.
+        if mode_for_role(current.role) == "writer":
+            checked = task_paths.validate_task_file(path, task_dir=task_dir)
+            if not checked.exists():
+                if git_after is None:
+                    return AcceptResult([], current.state, "git-after disappeared during acceptance")
+                try:
+                    atomic_write_text(checked, git_after, within=task_dir)
+                except OSError as exc:
+                    return AcceptResult([], current.state, f"git-after not written: {exc}")
+        for step, at in zip(plan.steps, times, strict=True):
+            if step.summary is not None:
+                current.receipt_summary = step.summary
+            append_event(current, step.to, by=BY, note=step.note, at=at)
+            fresh.task.updated_at = at
+        return AcceptResult([step.to for step in plan.steps], current.state, None, limit)
+
+    try:
+        return update_state(state_path, commit)
+    except (StateError, handoff_sync.HandoffError, task_paths.TaskPathError, OSError) as exc:
+        return AcceptResult([], state, f"acceptance could not be recorded: {exc}")

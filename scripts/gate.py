@@ -9,10 +9,8 @@ node, never transitions anything, never launches a session. `state add`
 (scripts/state) is the only thing that actually reserves a node, and only
 after `gate` (or marina's own judgment) says yes.
 
-Minimum tested Claude CLI version: 2.1.270 (only used, optionally and
-non-fatally, to list `claude agents --json --all` for the unknown-working
--session check of P_writer — read-only; skipped, with a note, when the
-CLI is unavailable, exactly like scripts/preflight.py).
+Minimum tested Claude CLI version: 2.1.306 (read-only manager inventory
+for automated admission and launch).
 
 Read-only: never writes anything, never invokes `subprocess` directly
 (the only process invocation anywhere in this module's own import chain is
@@ -21,37 +19,35 @@ inside scripts.common.list_manager_sessions, itself read-only:
 a source-grep demonstration. The CLI also reads (never writes) the
 project's `coordinator.toml` through scripts.marina.coordinator.load.
 
-Cross-task scope (P_writer, plan §5, D2): "any task whose targets
-intersect the new node's" means every `state.toml` under
-`.agent-state/<project>/tasks/*/state.toml` for the project the caller
-supplies, not just the task the proposed node belongs to. `load_task_docs`
-discovers and reads those; callers are responsible for pointing it at the
-real `.agent-state/<project>/tasks/` directory (or, in tests, a fixture
-tree shaped the same way).
+Managed task discovery reads every project's state under the kit's
+`.agent-state` directory. `load_task_docs` remains available for callers
+that explicitly inspect a local tasks directory.
 """
 
 from __future__ import annotations
 
 import argparse
 import dataclasses
+import tomllib
 import datetime
 import sys
 from pathlib import Path
+from subprocess import TimeoutExpired
 from typing import Callable, Iterable
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
-from scripts import common, status_claude
+from scripts import common, status_claude, task_paths
 from scripts.marina import coordinator as coordinator_mod
 from scripts.marina.coordinator import Coordinator
 from scripts.state import (
     Assignment, Event, NativeMeta, StateDoc, StateError, read_state, replaced_node, reviewed_writer,
 )
 from scripts.state.model import (
-    ACTIVE_WRITER_STATES,
     ASSIGNMENT_TYPES,
     EDGES,
     TERMINAL_STATES,
+    InvalidTargetsError,
     mode_for_role,
 )
 from scripts.state_lint import check_edge_compatibility
@@ -84,40 +80,131 @@ class GateResult:
 # --------------------------------------------------------------------------
 
 
+def _read_task_state(path: Path) -> StateDoc:
+    try:
+        return read_state(path)
+    except InvalidTargetsError as exc:
+        raise InvalidTargetsError(f"cannot read task state {path}: {exc}") from exc
+
+
 def load_task_docs(tasks_root: str | Path, *, exclude_slug: str | None = None) -> list[StateDoc]:
     """Read every `<tasks_root>/*/state.toml`, skipping `exclude_slug`.
 
-    Never raises on a missing `tasks_root` (returns an empty list); a
-    malformed `state.toml` under it still raises `StateError` — a broken
-    sibling task's state must not be silently ignored by a writer gate.
+    Missing directories produce an empty list. Refuse an invalid managed
+    path before reading it; malformed sibling documents still raise
+    `StateError` so the gate cannot ignore potentially active writers.
     """
 
     root = Path(tasks_root)
-    if not root.is_dir():
-        return []
+    managed = task_paths.STATE_DIR in root.parts
+    if managed:
+        if ".." in root.parts or root.name != task_paths.TASKS_DIR or root.parent.parent.name != task_paths.STATE_DIR:
+            raise task_paths.TaskPathError(f"not a canonical tasks directory: {root}")
+        root = task_paths.tasks_directory(root.parents[2], root.parent.name)
+    else:
+        if root.is_symlink():
+            raise task_paths.TaskPathError(f"tasks directory is a symlink, refusing it: {root}")
+        if not root.is_dir():
+            return []
     docs: list[StateDoc] = []
-    for state_path in sorted(root.glob("*/state.toml")):
-        doc = read_state(state_path)
+    for candidate in task_paths.state_candidates(root):
+        state_path = task_paths.validate_explicit_state(candidate)
+        if not state_path.exists():
+            continue
+        doc = _read_task_state(state_path)
+        if managed:
+            task_paths.validate_identity(state_path.parent, project=doc.task.project, task=doc.task.slug)
         if exclude_slug is not None and doc.task.slug == exclude_slug:
             continue
         docs.append(doc)
     return docs
 
 
-def active_writer_hits(docs: Iterable[StateDoc], targets: Iterable[str]) -> list[str]:
-    """Active `writer` nodes (any task) whose `targets` intersect `targets`."""
+def load_all_task_docs(kit_root: Path, *, exclude_state: Path | None) -> list[StateDoc]:
+    """Read every managed task except the exact state path supplied by the caller."""
 
-    target_set = set(targets)
+    namespace = task_paths.state_directory(kit_root)
+    excluded = exclude_state.resolve() if exclude_state is not None else None
+    try:
+        projects = sorted(namespace.iterdir())
+    except FileNotFoundError:
+        return []
+    docs = []
+    for project in projects:
+        if not (project.is_symlink() or project.is_dir()):
+            continue
+        tasks = task_paths.tasks_directory(kit_root, project.name)
+        for candidate in task_paths.state_candidates(tasks):
+            try:
+                path = task_paths.validate_explicit_state(candidate)
+                if path.resolve() == excluded:
+                    continue
+                try:
+                    doc = _read_task_state(path)
+                except FileNotFoundError:
+                    continue
+                task_paths.validate_identity(path.parent, project=doc.task.project, task=doc.task.slug)
+                docs.append(doc)
+            except (task_paths.TaskPathError, InvalidTargetsError):
+                raise
+            except (StateError, OSError, ValueError, TypeError, KeyError, AttributeError) as exc:
+                raise StateError(f"cannot read task state {candidate} ({type(exc).__name__})") from exc
+    return docs
+
+
+def overlapping_targets(left: Iterable[str], right: Iterable[str]) -> list[str]:
+    others = tuple(right)
+    return sorted({a for a in left if any(task_paths.paths_overlap(a, b) for b in others)})
+
+
+def _scope_source(doc: StateDoc) -> Path:
+    return Path(task_paths.STATE_DIR) / doc.task.project / task_paths.TASKS_DIR / doc.task.slug / task_paths.STATE_FILE
+
+
+def _validate_targets(targets: list[str], source: str) -> None:
+    if not targets:
+        raise StateError(f"{source}: scope requires at least one absolute target")
+    for target in targets:
+        try:
+            task_paths.normalize_target(target)
+        except task_paths.TaskPathError as exc:
+            raise StateError(f"{source}: scope requires absolute target paths") from exc
+
+
+def _validate_assignment_scope(doc: StateDoc, node: Assignment) -> None:
+    source = f"{_scope_source(doc)} nn={node.nn}"
+    if not isinstance(node.role, str) or not node.role or node.mode != mode_for_role(node.role):
+        raise StateError(f"{source}: mode does not match role")
+    _validate_targets(node.targets, source)
+
+
+def _validate_open_scopes(docs: Iterable[StateDoc]) -> None:
+    for doc in docs:
+        for node in doc.assignments:
+            if node.state not in TERMINAL_STATES:
+                _validate_assignment_scope(doc, node)
+
+
+def _node_hits(docs: Iterable[StateDoc], targets: Iterable[str], *, mode: str) -> list[str]:
+    targets = tuple(targets)
     hits: list[str] = []
     for doc in docs:
         for a in doc.assignments:
-            if a.mode == "writer" and a.state in ACTIVE_WRITER_STATES and set(a.targets) & target_set:
-                overlap = sorted(set(a.targets) & target_set)
+            if a.mode == mode and a.state not in TERMINAL_STATES:
+                overlap = overlapping_targets(a.targets, targets)
+                if not overlap:
+                    continue
                 hits.append(
-                    f"active writer nn={a.nn} (state={a.state!r}) in task {doc.task.slug!r} "
+                    f"active {mode} nn={a.nn} (state={a.state!r}) in task {doc.task.project}/{doc.task.slug} "
                     f"on overlapping targets {overlap}"
                 )
     return hits
+
+
+def active_writer_hits(docs: Iterable[StateDoc], targets: Iterable[str]) -> list[str]:
+    """Unclosed writer nodes (any task) whose targets overlap the proposal."""
+
+    return _node_hits(docs, targets, mode="writer")
 
 
 # --------------------------------------------------------------------------
@@ -318,6 +405,97 @@ def _is_coordinator(session: dict, coordinator: Coordinator | None) -> bool:
     )
 
 
+def collect_sessions(list_sessions: Callable[[], list[dict]]) -> tuple[list[dict] | None, str | None]:
+    """Collect external evidence outside L2/L3 and sanitize failure details."""
+
+    try:
+        return list_sessions(), None
+    except (common.ManagerUnavailable, common.ManagerSchemaError, TimeoutExpired, OSError) as exc:
+        return None, f"native manager unavailable ({type(exc).__name__})"
+
+
+def session_hits(docs: Iterable[StateDoc], targets: Iterable[str], *, mode: str,
+                 sessions: list[dict] | None, manager_error: str | None,
+                 coordinator: Coordinator | None) -> GateResult:
+    """Reconcile manager identities to stored targets, including closed nodes."""
+
+    if manager_error or sessions is None:
+        return GateResult(False, [manager_error or "native manager unavailable"])
+    if not isinstance(sessions, list):
+        return GateResult(False, ["native manager returned an invalid session inventory"])
+    docs, targets = list(docs), list(targets)
+    reasons, notes = [], []
+    assignments = [(doc, a) for doc in docs for a in doc.assignments if a.native.platform == "claude"]
+    for session in sessions:
+        try:
+            classification = status_claude.classify_session(session)
+            if not isinstance(session["name"], str):
+                raise common.ManagerSchemaError("invalid session name")
+            if session.get("cwd") is not None:
+                task_paths.normalize_target(session["cwd"])
+        except (common.ManagerSchemaError, task_paths.TaskPathError, TypeError):
+            return GateResult(False, ["native manager returned an invalid session entry"])
+        if classification == "finished":
+            continue
+        identity = (session.get("id"), session.get("sessionId"))
+        identified = [(doc, a) for doc, a in assignments if a.native.id and a.native.id in identity]
+        known = identified or [(doc, a) for doc, a in assignments if not a.native.id and a.title == session["name"]]
+        try:
+            for doc, a in known:
+                _validate_assignment_scope(doc, a)
+        except StateError as exc:
+            return GateResult(False, [str(exc)], notes)
+        overlapping = any((mode == "writer" or a.mode == "writer") and overlapping_targets(a.targets, targets)
+                          for _, a in known)
+        label = repr(str(session["name"])[:120])
+        if overlapping:
+            reasons.append(f"native session {label} is {classification} on overlapping targets")
+            continue
+        if identified:
+            continue
+        cwd = session.get("cwd")
+        if cwd is None:
+            candidates = [doc for doc in docs if session["name"].startswith(f"{doc.task.slug} —")]
+            try:
+                for doc in candidates:
+                    _validate_targets(doc.task.targets, f"{_scope_source(doc)} [task]")
+            except StateError as exc:
+                return GateResult(False, [str(exc)], notes)
+            if any(overlapping_targets(doc.task.targets, targets) for doc in candidates):
+                reasons.append(f"native session {label} is {classification} with unknown target")
+            continue
+        if not overlapping_targets([cwd], targets):
+            continue
+        if _is_coordinator(session, coordinator):
+            notes.append(f"coordinator session {coordinator.session_id[:8]} ignored")
+        else:
+            reasons.append(f"unknown {classification} session with cwd in the new node's targets: {label}")
+    return GateResult(not reasons, reasons, notes)
+
+
+def check_existing_node(state_path: Path, doc: StateDoc, node: Assignment, *, kit_root: Path,
+                        sessions: list[dict] | None, manager_error: str | None) -> GateResult:
+    """Refuse launch of an old reservation if it conflicts at preparation or launch."""
+
+    if node.native.platform != "claude":
+        return GateResult(False, ["manual fallback reservations cannot launch a Claude session"])
+    try:
+        _validate_assignment_scope(doc, node)
+        peers = load_all_task_docs(kit_root, exclude_state=state_path)
+        others = dataclasses.replace(doc, assignments=[a for a in doc.assignments if a.nn != node.nn])
+        others = [others, *peers]
+        _validate_open_scopes(others)
+        reasons = active_writer_hits(others, node.targets)
+        if node.mode == "writer":
+            reasons += _node_hits(others, node.targets, mode="reader")
+        evidence = session_hits([doc, *peers], node.targets, mode=node.mode, sessions=sessions,
+                                manager_error=manager_error, coordinator=coordinator_mod.load(kit_root, doc.task.project))
+    except (StateError, task_paths.TaskPathError, OSError) as exc:
+        return GateResult(False, [str(exc)])
+    reasons.extend(evidence.reasons)
+    return GateResult(not reasons, reasons, evidence.notes)
+
+
 def evaluate_gate(
     doc: StateDoc,
     *,
@@ -329,7 +507,10 @@ def evaluate_gate(
     sibling_docs: Iterable[StateDoc] = (),
     git_diff_acknowledged: bool = False,
     user_decided: bool = False,
-    list_sessions: Callable[[], list[dict]] = common.list_manager_sessions,
+    list_sessions: Callable[[], list[dict]] | None = None,
+    sessions: list[dict] | None = None,
+    manager_error: str | None = None,
+    platform: str = "claude",
     coordinator: Coordinator | None = None,
 ) -> GateResult:
     """Evaluate P0 + the relevant predicate(s) for a proposed new node.
@@ -345,42 +526,38 @@ def evaluate_gate(
     """
 
     targets = list(targets)
-    reasons, candidate = check_p0(doc, role=role, type_=type_, edge=edge, predecessor=predecessor, targets=targets)
+    all_docs = [doc, *sibling_docs]
+    try:
+        _validate_targets(targets, "proposed assignment")
+        _validate_open_scopes(all_docs)
+    except StateError as exc:
+        return GateResult(False, [str(exc)])
+    reasons, _ = check_p0(doc, role=role, type_=type_, edge=edge, predecessor=predecessor, targets=targets)
     notes: list[str] = []
     mode = mode_for_role(role)
 
-    all_docs = [doc, *sibling_docs]
     reasons += active_writer_hits(all_docs, targets)
 
     if mode == "writer":
-        if predecessor != 0:
-            pred = doc.get_assignment(predecessor)
+        pred = next((a for a in doc.assignments if a.nn == predecessor), None)
+        if pred is not None:
             if pred.state not in TERMINAL_STATES:
                 reasons.append(f"predecessor nn={predecessor} is not closed (state={pred.state!r})")
         if not git_diff_acknowledged:
             reasons.append(
                 "git status/diff since the last writer's git_before has not been acknowledged by the caller"
             )
-        try:
-            sessions = list_sessions()
-        except common.ManagerUnavailable as exc:
-            notes.append(f"native manager unavailable, skipped: {exc}")
-        else:
-            known_titles = {
-                a.title for d in all_docs for a in d.assignments if a.state in ACTIVE_WRITER_STATES
-            }
-            for session in sessions:
-                common.validate_manager_session_schema(session)
-                cwd = session.get("cwd")
-                if status_claude.classify_session(session) != "working" or cwd is None:
-                    continue
-                if cwd in targets and session.get("name") not in known_titles:
-                    if _is_coordinator(session, coordinator):
-                        notes.append(f"coordinator session {coordinator.session_id[:8]} ignored")
-                        continue
-                    reasons.append(
-                        f"unknown working session with cwd in the new node's targets: {session.get('name')!r}"
-                    )
+        reasons += _node_hits(all_docs, targets, mode="reader")
+
+    if list_sessions is not None:
+        sessions, manager_error = collect_sessions(list_sessions)
+    if platform == "claude" or sessions is not None:
+        result = session_hits(all_docs, targets, mode=mode, sessions=sessions,
+                              manager_error=manager_error, coordinator=coordinator)
+        reasons.extend(result.reasons)
+        notes.extend(result.notes)
+    elif manager_error or sessions is None:
+        notes.append("native manager unavailable; this reservation records a manual fallback only")
 
     if edge == "corrige":
         progresso = evaluate_p_progresso(doc, reviewer_nn=predecessor, user_decided=user_decided)
@@ -410,26 +587,50 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
 
     try:
-        doc = read_state(args.state)
-    except (StateError, FileNotFoundError) as exc:
+        state_path = task_paths.validate_explicit_state(args.state)
+        doc = _read_task_state(state_path)
+        if task_paths.STATE_DIR in state_path.parts:
+            task_paths.validate_identity(state_path.parent, project=doc.task.project, task=doc.task.slug)
+    except task_paths.TaskPathError as exc:
+        print(f"REFUSE\n  - task path refused: {exc}")
+        return 1
+    except InvalidTargetsError as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 2
+    except (StateError, OSError, tomllib.TOMLDecodeError, UnicodeError, TypeError, KeyError, AttributeError) as exc:
+        print(f"error: cannot read task state {state_path} ({type(exc).__name__})", file=sys.stderr)
+        return 2
 
-    sibling_docs = load_task_docs(args.tasks_root, exclude_slug=doc.task.slug) if args.tasks_root else []
+    try:
+        managed = task_paths.STATE_DIR in state_path.parts
+        kit_root = state_path.parents[4] if managed else Path(doc.task.kit_root)
+        if managed:
+            sibling_docs = load_all_task_docs(kit_root, exclude_state=state_path)
+        else:
+            sibling_docs = load_task_docs(args.tasks_root, exclude_slug=doc.task.slug) if args.tasks_root else []
+    except (task_paths.TaskPathError, StateError, OSError) as exc:
+        print(f"REFUSE\n  - cannot load sibling tasks: {exc}")
+        return 1
 
-    result = evaluate_gate(
-        doc,
-        role=args.role,
-        type_=args.type_,
-        edge=args.edge,
-        predecessor=args.predecessor,
-        targets=args.targets,
-        sibling_docs=sibling_docs,
-        git_diff_acknowledged=args.git_diff_acknowledged,
-        user_decided=args.user_decided,
-        list_sessions=common.list_manager_sessions,
-        coordinator=coordinator_mod.load(doc.task.kit_root, doc.task.project),
-    )
+    sessions, manager_error = collect_sessions(common.list_manager_sessions)
+    try:
+        result = evaluate_gate(
+            doc,
+            role=args.role,
+            type_=args.type_,
+            edge=args.edge,
+            predecessor=args.predecessor,
+            targets=args.targets,
+            sibling_docs=sibling_docs,
+            git_diff_acknowledged=args.git_diff_acknowledged,
+            user_decided=args.user_decided,
+            sessions=sessions,
+            manager_error=manager_error,
+            coordinator=coordinator_mod.load(kit_root, doc.task.project),
+        )
+    except task_paths.TaskPathError as exc:
+        print(f"REFUSE\n  - {exc}")
+        return 1
     for note in result.notes:
         print(f"NOTE: {note}")
     if result.allowed:
