@@ -15,11 +15,14 @@ appends events with an explicit `by`.
 
 from __future__ import annotations
 
+import copy
 import datetime
 import posixpath
 import tomllib
 from pathlib import Path
-from typing import Iterable
+from typing import Callable, Iterable, TypeVar
+
+from scripts import locks, task_paths
 
 from .model import (  # noqa: F401 - re-exported public API
     ACTIVE_WRITER_STATES,
@@ -58,6 +61,8 @@ __all__ = [
     "read_state",
     "dumps_state",
     "write_state",
+    "update_state",
+    "create_state",
     "init_state",
     "add_assignment",
     "append_event",
@@ -92,9 +97,46 @@ def dumps_state(doc: StateDoc) -> str:
 
 
 def write_state(path: str | Path, doc: StateDoc) -> None:
-    """Write a `StateDoc` to `path` using the minimal TOML writer."""
+    """Publish one complete snapshot. Use update_state for read-modify-write."""
 
-    Path(path).write_text(dumps_state(doc), encoding="utf-8")
+    path = task_paths.validate_explicit_state(path)
+    locks.atomic_write_text(path, dumps_state(doc), within=path.parent)
+
+
+T = TypeVar("T")
+
+
+def _validate_state_identity(path: Path, doc: StateDoc) -> None:
+    if task_paths.STATE_DIR in path.parts:
+        task_paths.validate_identity(path.parent, project=doc.task.project, task=doc.task.slug)
+
+
+def create_state(path: str | Path, doc: StateDoc) -> None:
+    """Publish a new state file only if it is still absent under L3."""
+
+    path = task_paths.validate_explicit_state(path)
+    _validate_state_identity(path, doc)
+    with locks.task_lock(path.parent):
+        path = task_paths.validate_explicit_state(path)
+        if path.exists():
+            raise StateError(f"refusing to overwrite existing state file: {path}")
+        write_state(path, doc)
+
+
+def update_state(path: str | Path, mutate: Callable[[StateDoc], T], *, timeout: float = 10.0) -> T:
+    """Reread under L3, apply a short mutation and publish only if changed."""
+
+    path = task_paths.validate_explicit_state(path)
+    with locks.task_lock(path.parent, timeout=timeout):
+        path = task_paths.validate_explicit_state(path)
+        doc = read_state(path)
+        _validate_state_identity(path, doc)
+        before = copy.deepcopy(doc.to_raw())
+        result = mutate(doc)
+        _validate_state_identity(path, doc)
+        if doc.to_raw() != before:
+            write_state(path, doc)
+    return result
 
 
 def _now() -> datetime.datetime:

@@ -12,6 +12,7 @@ import tempfile
 import unittest
 from contextlib import redirect_stdout
 from pathlib import Path
+from unittest import mock
 
 from scripts import state as st
 from scripts import status_claude
@@ -300,6 +301,34 @@ class RecordObservedTransitionTests(unittest.TestCase):
         self.assertTrue(wrote)
         self.assertEqual(st.read_state(self.state_path).get_assignment(1).state, "waiting_approval")
 
+    def test_absent_and_unknown_do_not_open_state_or_lock(self):
+        for classification in (None, "unknown"):
+            with self.subTest(classification=classification):
+                self.assertFalse(status_claude.record_observed_transition(self.state_path, 1, classification))
+                self.assertEqual(list(self.state_path.parent.iterdir()), [])
+
+    def test_managed_writer_requires_snapshot_before_finished(self):
+        task_dir = self.state_path.parent / ".agent-state" / "demo-project" / "tasks" / "demo-task"
+        task_dir.mkdir(parents=True)
+        path = task_dir / "state.toml"
+        _write_scratch_state(path, assignment_state="working")
+        doc = st.read_state(path)
+        doc.get_assignment(1).native.id = "182689df"
+        st.write_state(path, doc)
+        terminal = _session(state="done", id="182689df")
+        capture = mock.Mock(return_value="complete snapshot\n")
+
+        with mock.patch.object(status_claude, "atomic_write_text", side_effect=OSError("disk full")):
+            with self.assertRaisesRegex(OSError, "disk full"):
+                status_claude.record_observed_transition(path, 1, None, at=AT, session=terminal, git_snapshot=capture)
+        self.assertEqual(st.read_state(path).get_assignment(1).state, "working")
+        self.assertFalse((task_dir / "git-after-01.txt").exists())
+
+        self.assertTrue(status_claude.record_observed_transition(path, 1, None, at=AT, session=terminal,
+                                                                git_snapshot=capture))
+        self.assertEqual(st.read_state(path).get_assignment(1).state, "finished")
+        self.assertEqual((task_dir / "git-after-01.txt").read_text(encoding="utf-8"), "complete snapshot\n")
+
     def test_no_write_when_classification_is_unknown(self):
         _write_scratch_state(self.state_path, assignment_state="launched")
         before = self.state_path.read_text(encoding="utf-8")
@@ -335,6 +364,106 @@ class RecordObservedTransitionTests(unittest.TestCase):
         self.assertEqual(self.state_path.read_text(encoding="utf-8"), before)
 
 
+GRACE_OFFSETS = {0: None, 59: None, 60: "finished", 61: "finished"}
+IDLE_SESSIONS = {
+    "working/idle": {"state": "working", "status": "idle"},
+    "blocked/idle": {"state": "blocked", "status": "idle"},
+}
+
+
+def _assignment(state: str, *, launched_at: datetime.datetime | None = AT) -> st.Assignment:
+    """An in-memory assignment in `state`; `launched_at=None` omits the `launched` event."""
+
+    doc = st.StateDoc(schema=1, task=st.Task(
+        project="demo-project", slug="demo-task", title="Demo task", phase="delivery", kit_root="/tmp/kit",
+        targets=["/tmp/kit"], journal="/tmp/kit/checkpoint.md", next_nn=1, created_at=AT, updated_at=AT,
+    ), assignments=[])
+    a = st.add_assignment(doc, role="node-backend", type_="implementação", edge="inicia", predecessor=0,
+                          targets=["/tmp/kit"], at=AT)
+    if launched_at is not None:
+        st.append_event(a, "launched", by="test-fixture", at=launched_at, enforce=False)
+    if state != a.state:
+        st.append_event(a, state, by="test-fixture", at=AT, enforce=False)
+    if launched_at is None:
+        a.events = [e for e in a.events if e.to != "launched"]
+    return a
+
+
+class ObservedStateTests(unittest.TestCase):
+    """Stage 2: `observed_state` is the one pure rule every persisting caller uses."""
+
+    def test_idle_on_a_launched_node_waits_for_the_grace(self):
+        for label, idle in IDLE_SESSIONS.items():
+            for offset, expected in GRACE_OFFSETS.items():
+                with self.subTest(session=label, offset=offset):
+                    at = AT + datetime.timedelta(seconds=offset)
+                    self.assertEqual(status_claude.observed_state(_assignment("launched"), _session(**idle), at=at),
+                                     expected)
+
+    def test_native_terminal_state_is_finished_at_once(self):
+        for native in ("done", "failed", "stopped"):
+            with self.subTest(native=native):
+                self.assertEqual(status_claude.observed_state(_assignment("launched"), _session(state=native), at=AT),
+                                 "finished")
+
+    def test_idle_on_a_node_already_working_is_finished_at_once(self):
+        for label, idle in IDLE_SESSIONS.items():
+            with self.subTest(session=label):
+                self.assertEqual(status_claude.observed_state(_assignment("working"), _session(**idle), at=AT),
+                                 "finished")
+
+    def test_omitted_session_keeps_the_legacy_classification_but_not_past_the_grace(self):
+        a = _assignment("launched")
+        self.assertEqual(status_claude.observed_state(a, None, at=AT, classification="working"), "working")
+        self.assertIsNone(status_claude.observed_state(a, None, at=AT + datetime.timedelta(seconds=59),
+                                                       classification="finished"))
+        self.assertEqual(status_claude.observed_state(a, None, at=AT + datetime.timedelta(seconds=60),
+                                                      classification="finished"), "finished")
+        self.assertIsNone(status_claude.observed_state(a, None, at=AT))
+
+    def test_the_session_outranks_a_supplied_classification(self):
+        idle = _session(state="working", status="idle")
+        self.assertIsNone(status_claude.observed_state(_assignment("launched"), idle, at=AT, classification="finished"))
+        busy = _session(state="working", status="busy")
+        self.assertEqual(status_claude.observed_state(_assignment("launched"), busy, at=AT, classification="finished"),
+                         "working")
+
+    def test_without_a_reliable_launch_timestamp_idle_is_not_evidence(self):
+        idle = _session(state="blocked", status="idle")
+        late = AT + datetime.timedelta(hours=1)
+        self.assertIsNone(status_claude.observed_state(_assignment("launched", launched_at=None), idle, at=late))
+        naive = AT.replace(tzinfo=None)
+        self.assertIsNone(status_claude.observed_state(_assignment("launched", launched_at=naive), idle, at=late))
+        self.assertIsNone(status_claude.observed_state(_assignment("launched"), idle, at=late.replace(tzinfo=None)))
+        # A native terminal state needs no timestamp.
+        done = _session(state="done")
+        self.assertEqual(status_claude.observed_state(_assignment("launched", launched_at=None), done, at=late),
+                         "finished")
+
+    def test_unknown_waiting_and_working_sessions(self):
+        a = _assignment("launched")
+        self.assertIsNone(status_claude.observed_state(a, {"name": "interactive"}, at=AT))
+        waiting = _session(state="working", status="waiting", waitingFor="permission prompt")
+        self.assertEqual(status_claude.observed_state(a, waiting, at=AT), "waiting_approval")
+        self.assertEqual(status_claude.observed_state(a, _session(state="working", status="busy"), at=AT), "working")
+
+
+class RecordObservedTransitionLegacyTests(unittest.TestCase):
+    def setUp(self):
+        self.tmpdir = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmpdir.cleanup)
+        self.state_path = Path(self.tmpdir.name) / "state.toml"
+
+    def test_finished_without_a_session_does_not_bypass_the_grace(self):
+        _write_scratch_state(self.state_path, assignment_state="launched")
+        before = self.state_path.read_text(encoding="utf-8")
+        early = AT + datetime.timedelta(seconds=1)
+        self.assertFalse(status_claude.record_observed_transition(self.state_path, 1, "finished", at=early))
+        self.assertEqual(self.state_path.read_text(encoding="utf-8"), before)
+        late = AT + status_claude.LAUNCH_IDLE_GRACE
+        self.assertTrue(status_claude.record_observed_transition(self.state_path, 1, "finished", at=late))
+
+
 class MainCliStateRecordingTests(unittest.TestCase):
     """Finding 2 through the real CLI `main()` entry point: `--state`/`--nn`
     required together, and `status-claude`'s existing human-read behavior
@@ -368,7 +497,8 @@ class MainCliStateRecordingTests(unittest.TestCase):
         disambiguation filter, with no persistence attempted — a capability
         already reviewed and endorsed in a prior task (gate-launch-scripts)."""
         session = _session(state="working", cwd="/mnt/kit", name="demo-task — node-backend — 01 — implementação")
-        rc, out, err = self._run_main_with([session], ["--nn", "1"])
+        with mock.patch.object(st, "read_state", side_effect=AssertionError("unexpected state read")):
+            rc, out, err = self._run_main_with([session], ["--nn", "1"])
         self.assertEqual(rc, 0)
         self.assertIn("working", out)
         self.assertEqual(err, "")
@@ -382,6 +512,85 @@ class MainCliStateRecordingTests(unittest.TestCase):
         self.assertEqual(rc, 0, err)
         self.assertEqual(st.read_state(self.state_path).get_assignment(1).state, "working")
 
+    def test_manager_response_cannot_overwrite_a_newer_waiting_approval(self):
+        _write_scratch_state(self.state_path, assignment_state="working")
+        session = _session(id="abc123", status="busy")
+        argv = ["--nn", "1", "--state", str(self.state_path)]
+        doc = st.read_state(self.state_path)
+        doc.get_assignment(1).native.id = session["id"]
+        st.write_state(self.state_path, doc)
+
+        def manager():
+            def wait_for_approval(fresh):
+                assignment = fresh.get_assignment(1)
+                st.append_event(assignment, "waiting_approval", by="concurrent", at=AT)
+            st.update_state(self.state_path, wait_for_approval)
+            return [session]
+
+        with mock.patch.object(status_claude.common, "list_manager_sessions", manager):
+            with redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+                self.assertEqual(status_claude.main(argv), 0)
+        assignment = st.read_state(self.state_path).get_assignment(1)
+        self.assertEqual(assignment.state, "waiting_approval")
+        self.assertEqual(assignment.events[-1].by, "concurrent")
+
+        rc, _, err = self._run_main_with([session], argv)
+        self.assertEqual(rc, 0, err)
+        assignment = st.read_state(self.state_path).get_assignment(1)
+        self.assertEqual(assignment.state, "working")
+        self.assertEqual([event.by for event in assignment.events[-2:]], ["concurrent", "status"])
+
+    def test_manager_observation_survives_an_update_to_a_different_assignment(self):
+        _write_scratch_state(self.state_path, assignment_state="launched")
+        argv = ["--nn", "1", "--state", str(self.state_path)]
+        at = AT + datetime.timedelta(seconds=1)
+
+        def manager():
+            def add_review(fresh):
+                st.add_assignment(
+                    fresh, role="reviewer", type_="revisão", edge="revisa",
+                    predecessor=1, targets=["/tmp/kit"], at=AT,
+                )
+            st.update_state(self.state_path, add_review)
+            return [_session()]
+
+        with mock.patch.object(status_claude.common, "list_manager_sessions", manager):
+            with mock.patch.object(status_claude, "_now", return_value=at):
+                with redirect_stdout(io.StringIO()):
+                    self.assertEqual(status_claude.main(argv), 0)
+        doc = st.read_state(self.state_path)
+        self.assertEqual(doc.get_assignment(1).state, "working")
+        self.assertEqual(doc.get_assignment(1).events[-1].at, at)
+        self.assertEqual(doc.get_assignment(2).state, "reserved")
+
+    def test_idle_on_a_launched_node_waits_for_the_grace(self):
+        """Stage 2 parity: the CLI persists through the same rule as runner/accept/watch."""
+
+        name = "demo-task — node-backend — 01 — implementação"
+        for label, idle in IDLE_SESSIONS.items():
+            for offset, expected in GRACE_OFFSETS.items():
+                with self.subTest(session=label, offset=offset):
+                    _write_scratch_state(self.state_path, assignment_state="launched")
+                    at = AT + datetime.timedelta(seconds=offset)
+                    with mock.patch.object(status_claude, "_now", lambda: at, create=True):
+                        rc, out, err = self._run_main_with(
+                            [_session(name=name, **idle)], ["--nn", "1", "--state", str(self.state_path)]
+                        )
+                    self.assertEqual(rc, 0, err)
+                    # The listing stays the raw manager reading.
+                    self.assertIn("finished", out)
+                    a = st.read_state(self.state_path).get_assignment(1)
+                    self.assertEqual(a.state, expected or "launched")
+                    if expected:
+                        self.assertEqual(a.events[-1].at, at)
+
+    def test_native_terminal_state_is_recorded_at_once(self):
+        _write_scratch_state(self.state_path, assignment_state="launched")
+        with mock.patch.object(status_claude, "_now", lambda: AT, create=True):
+            rc, _, err = self._run_main_with([_session(state="failed")], ["--nn", "1", "--state", str(self.state_path)])
+        self.assertEqual(rc, 0, err)
+        self.assertEqual(st.read_state(self.state_path).get_assignment(1).state, "finished")
+
     def test_without_state_or_nn_behaves_exactly_as_before(self):
         """Regression: `report()`/`main()`'s existing multi-match, human-read
         output is unaffected when `--state`/`--nn` are not supplied — purely
@@ -392,6 +601,21 @@ class MainCliStateRecordingTests(unittest.TestCase):
         self.assertEqual(rc, 0)
         self.assertIn("finished", out)
         self.assertEqual(err, "")
+
+    def test_symlinked_state_is_refused_before_the_manager_or_any_write(self):
+        """Plan stage 3: `--state` gets the same confinement as `scripts.state`."""
+
+        outside = Path(self.tmpdir.name) / "outside.toml"
+        _write_scratch_state(outside, assignment_state="launched")
+        before = outside.read_bytes()
+        link = Path(self.tmpdir.name) / "linked-state.toml"
+        link.symlink_to(outside)
+        with mock.patch.object(status_claude, "record_observed_transition") as recorder:
+            rc, _, err = self._run_main_with([_session(state="failed")], ["--nn", "1", "--state", str(link)])
+        self.assertEqual(rc, 2)
+        self.assertIn("symlink", err)
+        recorder.assert_not_called()
+        self.assertEqual(outside.read_bytes(), before)
 
 
 if __name__ == "__main__":

@@ -29,6 +29,10 @@ class StateError(ValueError):
     """A state.toml document (or a requested operation on one) is invalid."""
 
 
+class InvalidTargetsError(StateError):
+    """A targets field has the wrong TOML type."""
+
+
 # Roles whose `mode` is "reader"; every other role is a "writer" (plan §2.4).
 READER_ROLES = frozenset({"reviewer", "architect", "analista-redmine"})
 
@@ -89,6 +93,12 @@ def can_transition(from_state: str, to_state: str) -> bool:
 
 def _require(d: dict, fields: tuple[str, ...], what: str) -> list[str]:
     return [f for f in fields if f not in d]
+
+
+def _parse_targets(value: Any, field: str) -> list[str]:
+    if not isinstance(value, list) or any(not isinstance(target, str) for target in value):
+        raise InvalidTargetsError(f"{field} must be an array of strings")
+    return list(value)
 
 
 # --------------------------------------------------------------------------
@@ -265,7 +275,7 @@ class Assignment:
             mode=d["mode"],
             edge=d["edge"],
             predecessor=int(d["predecessor"]),
-            targets=list(d["targets"]),
+            targets=_parse_targets(d["targets"], f"assignments[].targets (nn={d['nn']})"),
             title=d["title"],
             state=d["state"],
             handoff=d["handoff"],
@@ -348,7 +358,7 @@ class Task:
             title=d["title"],
             phase=d["phase"],
             kit_root=d["kit_root"],
-            targets=list(d["targets"]),
+            targets=_parse_targets(d["targets"], "task.targets"),
             journal=d["journal"],
             next_nn=int(d["next_nn"]),
             created_at=d["created_at"],

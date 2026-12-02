@@ -13,8 +13,12 @@ nothing about that predicate is cross-task.
 from __future__ import annotations
 
 import datetime
+import tempfile
 import unittest
+from contextlib import redirect_stderr, redirect_stdout
+from io import StringIO
 from pathlib import Path
+from unittest import mock
 
 import scripts.state as st
 from scripts import gate
@@ -38,6 +42,52 @@ class LoadTaskDocsTests(unittest.TestCase):
 
     def test_missing_root_returns_empty(self):
         self.assertEqual(gate.load_task_docs(FIXTURES / "does-not-exist"), [])
+
+    def test_gate_reports_the_path_and_invalid_targets_field_of_current_state(self):
+        fixture = (FIXTURES / "task-b" / "state.toml").read_text(encoding="utf-8")
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "state.toml"
+            path.write_text(fixture.replace('targets = ["/mnt/example/target-b"]', "targets = [1]"), encoding="utf-8")
+
+            out, err = StringIO(), StringIO()
+            with redirect_stdout(out), redirect_stderr(err), mock.patch.object(
+                gate.common, "list_manager_sessions", side_effect=OSError("fixture manager offline")
+            ) as manager:
+                code = gate.main(["--state", str(path), "--role", "node-backend", "--type", "implementação",
+                                  "--edge", "inicia", "--predecessor", "0", "--target", tmp])
+
+            self.assertEqual(code, 2, out.getvalue() + err.getvalue())
+            self.assertIn(str(path), err.getvalue())
+            self.assertIn("task.targets", err.getvalue())
+            manager.assert_not_called()
+
+    def test_managed_gate_refuses_sibling_before_reading_its_state(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / ".agent-state" / "demo" / "tasks"
+            own = root / "t1" / "state.toml"
+            own.parent.mkdir(parents=True)
+            doc = st.init_state(own, project="demo", slug="t1", title="Demo", kit_root=tmp,
+                                targets=[tmp], at=AT)
+            st.write_state(own, doc)
+            sibling = root / "t2" / "state.toml"
+            sibling.parent.mkdir()
+            sibling.symlink_to("unused")
+
+            def read_only_own(path):
+                if Path(path) != own:
+                    raise AssertionError("unexpected sibling read")
+                return doc
+
+            out = StringIO()
+            with redirect_stdout(out), mock.patch.object(gate, "read_state", side_effect=read_only_own), \
+                    mock.patch.object(gate.common, "list_manager_sessions",
+                                      side_effect=AssertionError("unexpected manager call")):
+                code = gate.main(["--state", str(own), "--tasks-root", str(root), "--role", "node-backend",
+                                  "--type", "implementação", "--edge", "inicia", "--predecessor", "0",
+                                  "--target", tmp, "--git-diff-acknowledged"])
+            self.assertEqual(code, 1, out.getvalue())
+            self.assertIn("REFUSE", out.getvalue())
+            self.assertIn("symlink", out.getvalue())
 
 
 class PWriterCrossTaskTests(unittest.TestCase):
@@ -76,6 +126,22 @@ class PWriterCrossTaskTests(unittest.TestCase):
             list_sessions=_no_sessions,
         )
         self.assertTrue(result.allowed, result.reasons)
+
+    def test_invalid_open_scope_refuses_admission_with_the_state_path(self):
+        for targets, mode in (([], "writer"), (["relative"], "writer"),
+                              (["/mnt/example/target-a"], "reader")):
+            with self.subTest(targets=targets, mode=mode):
+                current = st.read_state(FIXTURES / "task-b" / "state.toml")
+                peer = st.read_state(FIXTURES / "task-a" / "state.toml")
+                peer.assignments[0].targets, peer.assignments[0].mode = targets, mode
+                result = gate.evaluate_gate(
+                    current, role="node-backend", type_="implementação", edge="inicia", predecessor=0,
+                    targets=["/mnt/example/target-b"], sibling_docs=[peer], git_diff_acknowledged=True,
+                    sessions=[],
+                )
+                self.assertFalse(result.allowed)
+                self.assertIn("/tasks/task-a/state.toml", result.reasons[0])
+                self.assertIn("nn=1", result.reasons[0])
 
 
 class PReaderCrossTaskTests(unittest.TestCase):
@@ -341,7 +407,7 @@ class P0AndWriterPlumbingTests(unittest.TestCase):
         self.assertFalse(result.allowed)
         self.assertTrue(any("git status/diff" in r for r in result.reasons))
 
-    def test_manager_unavailable_is_noted_not_fatal(self):
+    def test_manager_unavailable_refuses_automated_admission(self):
         doc = st.read_state(FIXTURES / "task-b" / "state.toml")
 
         def unavailable():
@@ -351,8 +417,8 @@ class P0AndWriterPlumbingTests(unittest.TestCase):
             doc, role="node-backend", type_="implementação", edge="inicia", predecessor=0,
             targets=["/mnt/example/target-b"], git_diff_acknowledged=True, list_sessions=unavailable,
         )
-        self.assertTrue(result.allowed, result.reasons)
-        self.assertTrue(any("unavailable" in n for n in result.notes))
+        self.assertFalse(result.allowed)
+        self.assertTrue(any("unavailable" in r for r in result.reasons))
 
 
 if __name__ == "__main__":

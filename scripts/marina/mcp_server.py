@@ -16,10 +16,13 @@ Tools (docs/plano-f5-servidor-mcp-2026-10.md):
 
 No tool approves an envelope: only `marina go` or `marina approve` on a TTY does. The kit
 root is the server's own and never a tool argument; `project`/`task` must
-fullmatch `^[a-z0-9-]+$`. The four tools that change state refuse while a
+fullmatch `^[a-z0-9-]+$`. Every call first resolves the task's canonical
+`state.toml` through scripts/task_paths.py — no symlinked component below
+the kit root, broken or not — and refuses before any read or write
+otherwise. The four tools that change state refuse while a
 `marina run` holds the task lock (plan decision 6). Writes stay inside the
 task directory, except `.agent-state/<project>/coordinator.toml`: every call
-with a `project` first records the calling session as the project's
+that passed that check then records the calling session as the project's
 coordinator (scripts/marina/coordinator.py; best effort, never fails the tool).
 
 Minimum tested Claude CLI version: 2.1.306 — through `launch_claude` and the
@@ -32,20 +35,17 @@ import dataclasses
 import datetime
 import json
 import os
-import re
 import sys
-import tempfile
 from pathlib import Path
 from typing import Any, Callable, Mapping, TextIO
 
-from scripts import common, gate, handoff_sync, launch_claude, status_claude
+from scripts import admission, common, gate, locks, handoff_sync, launch_claude, status_claude, task_paths
 from scripts.marina import envelope as env_mod
-from scripts.marina import accept, coordinator, runner
-from scripts.state import StateDoc, StateError, add_assignment, dumps_state, read_state
+from scripts.marina import accept, coordinator, run_files, runner
+from scripts.state import StateDoc, StateError, read_state, update_state
 
 PROTOCOL_VERSIONS = ("2025-06-18", "2025-03-26", "2024-11-05")
 SERVER_INFO = {"name": "marina", "version": "0.5.0"}
-_SLUG_RE = re.compile(r"^[a-z0-9-]+$")
 
 
 class ToolError(Exception):
@@ -104,7 +104,8 @@ _TOOLS: list[tuple[str, str, dict, list[str], bool]] = [
      {"envelope": {"type": "object"}}, ["envelope"], False),
     ("state_reserve", "Reserve a new node (state add, by marina); run gate_check first.",
      {**_NODE, "allowlist": {"type": "array", "items": {"type": "string"}}, "platform": {"type": "string"},
-      "reason": {"type": "string"}, "note": {"type": "string"}},
+      "reason": {"type": "string"}, "note": {"type": "string"},
+      "git_diff_acknowledged": {"type": "boolean"}, "user_decided": {"type": "boolean"}},
      ["role", "type", "edge", "predecessor", "targets", "allowlist"], False),
     ("launch_node", "Launch one reserved or prepared node outside an envelope (preflight + launch_claude).",
      {"nn": {"type": "integer"}}, ["nn"], False),
@@ -215,9 +216,11 @@ class Server:
     def _call(self, name: str, arguments: Any) -> dict:
         try:
             _check_arguments(self._schemas[name], arguments)
+            # The task perimeter is inspected before anything, registration included.
+            self._state_path(arguments["project"], arguments["task"])
             self._register_coordinator(arguments.get("project"))
             payload, is_error = self._handlers[name](**arguments), False
-        except ToolError as exc:
+        except (ToolError, task_paths.TaskPathError) as exc:
             payload, is_error = {"error": str(exc)}, True
         except Exception as exc:  # noqa: BLE001 — a tool failure is a result, never a crash
             payload, is_error = {"error": f"{type(exc).__name__}: {exc}"}, True
@@ -239,29 +242,20 @@ class Server:
             print(f"marina mcp: coordinator registration skipped: {type(exc).__name__}", file=sys.stderr)
 
     def _state_path(self, project: str, task: str) -> Path:
-        for label, value in (("project", project), ("task", task)):
-            if not _SLUG_RE.fullmatch(value):
-                raise ToolError(f"{label} must match ^[a-z0-9-]+$, got {value!r}")
-        path = self.kit_root / ".agent-state" / project / "tasks" / task / "state.toml"
+        try:
+            path = task_paths.task_state_path(self.kit_root, project, task)
+        except task_paths.TaskPathError as exc:
+            raise ToolError(f"task path refused: {exc}") from exc
         if not path.is_file():
             raise ToolError(f"no state.toml for {project}/{task}")
         return path
 
     @staticmethod
-    def _refuse_if_running(state_path: Path) -> None:
-        if (state_path.parent / runner.LOCK_NAME).exists():
-            raise ToolError("a marina run holds this task's lock; use run_stop or wait for it to end")
-
-    @staticmethod
-    def _write_doc(state_path: Path, doc: StateDoc) -> None:
-        fd, tmp = tempfile.mkstemp(prefix=".state.toml.", dir=state_path.parent)
+    def _task_file(state_path: Path, name: str) -> Path:
         try:
-            with os.fdopen(fd, "w", encoding="utf-8") as stream:
-                stream.write(dumps_state(doc))
-            os.replace(tmp, state_path)
-        finally:
-            if os.path.exists(tmp):
-                os.unlink(tmp)
+            return run_files.task_file(state_path.parent, name)
+        except task_paths.TaskPathError as exc:
+            raise ToolError(f"task path refused: {exc}") from exc
 
     def _approved_envelope(self, doc: StateDoc, task_dir: Path) -> env_mod.Envelope:
         try:
@@ -304,7 +298,7 @@ class Server:
         errors = env_mod.validate_envelope(env, doc=doc, kit_root=self.kit_root, task_dir=state_path.parent)
         try:
             sha = env_mod.compute_hash(env, task_dir=state_path.parent)
-        except OSError as exc:
+        except (OSError, task_paths.TaskPathError) as exc:
             sha, errors = None, [*errors, f"cannot hash the envelope: {exc}"]
         approved = env.approval is not None
         return {"envelope": doc.envelope, "approved": approved,
@@ -331,12 +325,17 @@ class Server:
                          targets: list[str], git_diff_acknowledged: bool = False, user_decided: bool = False) -> dict:
         state_path = self._state_path(project, task)
         doc = read_state(state_path)
-        result = gate.evaluate_gate(
-            doc, role=role, type_=type, edge=edge, predecessor=predecessor, targets=targets,
-            sibling_docs=gate.load_task_docs(state_path.parent.parent, exclude_slug=doc.task.slug),
-            git_diff_acknowledged=git_diff_acknowledged, user_decided=user_decided,
-            list_sessions=self.deps.list_sessions, coordinator=coordinator.load(self.kit_root, project),
-        )
+        sessions, manager_error = gate.collect_sessions(self.deps.list_sessions)
+        try:
+            siblings = gate.load_all_task_docs(self.kit_root, exclude_state=state_path)
+            result = gate.evaluate_gate(
+                doc, role=role, type_=type, edge=edge, predecessor=predecessor, targets=targets,
+                sibling_docs=siblings,
+                git_diff_acknowledged=git_diff_acknowledged, user_decided=user_decided,
+                sessions=sessions, manager_error=manager_error, coordinator=coordinator.load(self.kit_root, project),
+            )
+        except (StateError, task_paths.TaskPathError, OSError) as exc:
+            return {"allowed": False, "reasons": [str(exc)], "notes": []}
         return {"allowed": result.allowed, "reasons": result.reasons, "notes": result.notes}
 
     def _tool_decision_preview(self, project: str, task: str) -> dict:
@@ -363,7 +362,10 @@ class Server:
 
     def _tool_envelope_draft(self, project: str, task: str, envelope: dict) -> dict:
         state_path = self._state_path(project, task)
-        self._refuse_if_running(state_path)
+        with locks.run_guard(state_path.parent):
+            return self._draft_locked(state_path, envelope)
+
+    def _draft_locked(self, state_path: Path, envelope: dict) -> dict:
         if "approval" in envelope:
             raise ToolError("a draft never carries [envelope.approval]; only `marina go` or `marina approve` records it")
         try:
@@ -372,34 +374,46 @@ class Server:
             raise ToolError(str(exc)) from exc
         doc = read_state(state_path)
         had_approval = isinstance(doc.envelope, dict) and "approval" in doc.envelope
-        doc.envelope = env_mod.envelope_to_raw(env)
-        doc.task.updated_at = datetime.datetime.now().astimezone()
-        self._write_doc(state_path, doc)
         errors = env_mod.validate_envelope(env, doc=doc, kit_root=self.kit_root, task_dir=state_path.parent)
         try:
             sha = env_mod.compute_hash(env, task_dir=state_path.parent)
+        except task_paths.TaskPathError as exc:
+            return {"written": False, "approval_cleared": False,
+                    "errors": [*errors, f"cannot hash the envelope: {exc}"], "sha256": None}
         except OSError:
             sha = None
+        at = datetime.datetime.now().astimezone()
+
+        def draft(fresh: StateDoc) -> None:
+            if (fresh.task.created_at != doc.task.created_at or fresh.task.targets != doc.task.targets
+                    or fresh.envelope != doc.envelope):
+                raise ToolError("task or envelope changed during draft validation; retry from current state")
+            fresh.envelope = env_mod.envelope_to_raw(env)
+            fresh.task.updated_at = at
+
+        update_state(state_path, draft)
         return {"written": True, "approval_cleared": had_approval, "errors": errors, "sha256": sha}
 
     def _tool_state_reserve(self, project: str, task: str, role: str, type: str, edge: str, predecessor: int,
                             targets: list[str], allowlist: list[str], platform: str = "claude", reason: str = "",
-                            note: str = "") -> dict:
+                            note: str = "", git_diff_acknowledged: bool = False, user_decided: bool = False) -> dict:
         state_path = self._state_path(project, task)
-        self._refuse_if_running(state_path)
-        doc = read_state(state_path)
-        try:
-            a = add_assignment(doc, role=role, type_=type, edge=edge, predecessor=predecessor, targets=targets,
-                               platform=platform, reason=reason, allowlist=allowlist, note=note, by="marina")
-        except StateError as exc:
-            raise ToolError(str(exc)) from exc
-        self._write_doc(state_path, doc)
+        sessions, manager_error = gate.collect_sessions(self.deps.list_sessions)
+        result = admission.admit_node(
+            state_path, kit_root=self.kit_root, role=role, type_=type, edge=edge, predecessor=predecessor,
+            targets=targets, allowlist=allowlist, sessions=sessions, manager_error=manager_error,
+            platform=platform, reason=reason, git_diff_acknowledged=git_diff_acknowledged,
+            user_decided=user_decided, by="marina", note=note, at=datetime.datetime.now().astimezone(),
+        )
+        if not result.allowed:
+            return {"allowed": False, "error": result.reasons[0], "reasons": result.reasons, "notes": result.notes}, True
+        a = result.assignment
         return {"nn": a.nn, "title": a.title, "handoff": a.handoff, "receipt": a.receipt}
 
     def _tool_launch_node(self, project: str, task: str, nn: int) -> Any:
         state_path = self._state_path(project, task)
-        self._refuse_if_running(state_path)
-        result = self.deps.run_launch(state_path, nn, kit_root=self.kit_root)
+        with locks.run_guard(state_path.parent):
+            result = self.deps.run_launch(state_path, nn, kit_root=self.kit_root)
         payload = {"ok": result.ok, "session_id": result.session_id, "reasons": list(result.reasons),
                    "notes": list(result.notes)}
         return payload, not result.ok
@@ -407,7 +421,6 @@ class Server:
     def _tool_run_start(self, project: str, task: str, interval: float, max_duration: str,
                         notify_cmd: str | None = None) -> dict:
         state_path = self._state_path(project, task)
-        self._refuse_if_running(state_path)
         if not interval > 0:
             raise ToolError("interval must be > 0")
         try:
@@ -415,14 +428,17 @@ class Server:
         except env_mod.EnvelopeError as exc:
             raise ToolError(str(exc)) from exc
         task_dir = state_path.parent
-        self._approved_envelope(read_state(state_path), task_dir)
+        log = self._task_file(state_path, run_files.LOG_NAME)
+        with locks.run_guard(task_dir):
+            self._approved_envelope(read_state(state_path), task_dir)
         argv = runner.run_argv(self.kit_root, project, task, interval=interval, max_duration=max_duration,
                                notify_cmd=notify_cmd)
-        log = task_dir / runner.LOG_NAME
         return {"pid": self.deps.spawn(argv, self.kit_root, log), "log": str(log)}
 
     def _tool_run_stop(self, project: str, task: str) -> Any:
-        requested = runner.request_stop(self._state_path(project, task))
+        state_path = self._state_path(project, task)
+        self._task_file(state_path, run_files.STOP_NAME)
+        requested = run_files.request_stop(state_path)
         return {"requested": requested}, not requested
 
     def _tool_node_accept(self, project: str, task: str, nn: int) -> Any:

@@ -83,11 +83,12 @@ def transcript_tail(session_id: str, projects_root: Path) -> str | None:
         matches = sorted(Path(projects_root).glob(f"*/{session_id}.jsonl"))
         if not matches:
             return None
-        with matches[0].open("rb") as fh:
+        with matches[0].open("rb", buffering=0) as fh:
             fh.seek(0, 2)
             size = fh.tell()
             fh.seek(max(size - TRANSCRIPT_TAIL, 0))
-            return fh.read().decode("utf-8", errors="replace")
+            # Include appends that fit in the read budget after observing EOF.
+            return fh.read(TRANSCRIPT_TAIL).decode("utf-8", errors="replace")
     except OSError:
         return None
 

@@ -84,8 +84,31 @@ class RoundTripTests(unittest.TestCase):
         text2 = st.dumps_state(doc2)
         self.assertEqual(tomllib.loads(text1), tomllib.loads(text2))
 
+    def test_targets_round_trip_preserves_spelling_order_and_duplicates(self):
+        raw = tomllib.loads(FIXTURE.read_text(encoding="utf-8"))
+        raw["task"]["targets"] = ["/fixture/z/", "/fixture/a/../b", "/fixture/z/"]
+        raw["assignments"][0]["targets"] = ["/fixture/b/", "/fixture/a"]
+
+        doc = st.StateDoc.from_raw(raw)
+        rewritten = st.parse_state_text(st.dumps_state(doc))
+
+        self.assertEqual(rewritten.task.targets, ["/fixture/z/", "/fixture/a/../b", "/fixture/z/"])
+        self.assertEqual(rewritten.assignments[0].targets, ["/fixture/b/", "/fixture/a"])
+
 
 class StructuralValidationTests(unittest.TestCase):
+    def test_task_and_assignment_targets_require_a_toml_array_of_strings(self):
+        fixture = FIXTURE.read_text(encoding="utf-8")
+        for field in ("task.targets", "assignments[].targets"):
+            for value in ('"example"', '{label = "example"}', '["example", 1]', '1'):
+                with self.subTest(field=field, value=value):
+                    raw = tomllib.loads(fixture)
+                    record = raw["task"] if field == "task.targets" else raw["assignments"][0]
+                    record.update(tomllib.loads(f"targets = {value}"))
+                    with self.assertRaises(StateError) as caught:
+                        st.StateDoc.from_raw(raw)
+                    self.assertIn(field, str(caught.exception))
+
     def test_missing_task_field_raises(self):
         raw = {"schema": 1, "task": {"project": "demo"}}
         with self.assertRaises(StateError):

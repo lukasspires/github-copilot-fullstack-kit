@@ -7,11 +7,11 @@ Minimum tested Claude CLI version: none (no native CLI invoked).
 
 from __future__ import annotations
 
-import os
 import re
-import tempfile
 from pathlib import Path
 
+from scripts import task_paths
+from scripts.locks import atomic_write_text
 from scripts.state.model import Assignment, StateDoc
 
 
@@ -19,29 +19,72 @@ class HandoffError(ValueError):
     """A handoff cannot safely be prepared or launched."""
 
 
+def canonical_task_dir(state_path: str | Path, kit_root: str | Path) -> Path:
+    """The task directory of `state_path`, checked before the state is read (HandoffError otherwise)."""
+
+    try:
+        return task_paths.task_dir_for_state(state_path, kit_root=kit_root)
+    except task_paths.TaskPathError as exc:
+        raise HandoffError(f"state path is outside its canonical task location: {exc}") from exc
+
+
+def task_file(task_dir: Path, name: str) -> Path:
+    """`task_dir / name` after confinement (HandoffError otherwise)."""
+
+    try:
+        return task_paths.validate_task_file(Path(task_dir) / name, task_dir=Path(task_dir))
+    except task_paths.TaskPathError as exc:
+        raise HandoffError(f"task file refused: {exc}") from exc
+
+
+def validate_task_document(state_path: str | Path, doc: StateDoc, kit_root: str | Path) -> Path:
+    """The task directory, once `doc` names that task and its journal is that directory's `checkpoint.md`.
+
+    `add_assignment` derives every new node's handoff and receipt from the
+    journal's directory, so a journal elsewhere would redirect them.
+    """
+
+    task_dir = canonical_task_dir(state_path, kit_root)
+    try:
+        task_paths.validate_identity(task_dir, project=doc.task.project, task=doc.task.slug)
+    except task_paths.TaskPathError as exc:
+        raise HandoffError(f"state path is outside its canonical task location: {exc}") from exc
+    journal = task_dir.parents[3] / doc.task.journal
+    if journal != task_dir / "checkpoint.md":
+        raise HandoffError(f"journal path is outside its canonical task location: {journal}")
+    try:
+        task_paths.validate_task_file(journal, task_dir=task_dir)
+    except task_paths.TaskPathError as exc:
+        raise HandoffError(f"journal path is outside its canonical task location: {exc}") from exc
+    return task_dir
+
+
 def validate_task_paths(state_path: str | Path, doc: StateDoc, assignment: Assignment, kit_root: Path) -> Path:
-    """Require every task file to occupy its canonical, non-escaped location."""
+    """Require every task file to occupy its canonical, non-aliased location (scripts/task_paths.py).
 
-    root = kit_root.resolve()
-    task_dir = root / ".agent-state" / doc.task.project / "tasks" / doc.task.slug
-    if task_dir.resolve() != task_dir:
-        raise HandoffError("canonical task directory escapes through a symlink")
+    The state path decides the task directory; the document must name that
+    same task, and the journal, handoff and receipt recorded in it must be
+    exactly the canonical files of that directory — never a destination
+    taken from the state payload.
+    """
 
+    task_dir = validate_task_document(state_path, doc, kit_root)
+    root = task_dir.parents[3]
     expected = {
-        "state": task_dir / "state.toml",
-        "journal": task_dir / "checkpoint.md",
         "handoff": task_dir / f"{assignment.nn:02d}-{assignment.role}-handoff.md",
         "receipt": task_dir / f"{assignment.nn:02d}-{assignment.role}-receipt.md",
     }
     paths = {
-        "state": Path(state_path),
-        "journal": root / doc.task.journal,
         "handoff": root / assignment.handoff,
         "receipt": root / assignment.receipt,
     }
     for field, path in paths.items():
-        if path.absolute() != expected[field] or path.resolve() != expected[field]:
+        if path != expected[field]:
             raise HandoffError(f"{field} path is outside its canonical task location: {path}")
+        try:
+            task_paths.validate_task_file(path, task_dir=task_dir)
+        except task_paths.TaskPathError as exc:
+            raise HandoffError(f"{field} path is outside its canonical task location: {exc}") from exc
     return task_dir
 
 
@@ -53,8 +96,14 @@ _ALLOW_BULLET = re.compile(
     r"^[ \t]*[-*][ \t]+`(?:[A-Z][A-Za-z0-9_.]*|mcp__[A-Za-z0-9_.]+)"
     r"(?:\([^`\r\n]*\))?`[ \t]*(?:\r?\n|$)"
 )
-_FIELD_PATH = re.compile(r"`?(/[^\s`]+)`?")
+# A backticked absolute path may contain spaces (a kit under "meu kit — ação/"); a bare one may not.
+_FIELD_PATH = re.compile(r"`(/[^`\r\n]+)`|(/[^\s`]+)")
 _BROAD_BASH = re.compile(r"^Bash(?:\(\s*\*\s*\))?$", re.IGNORECASE)
+
+
+def _field_path(line: str | None) -> str:
+    match = _FIELD_PATH.search(line or "")
+    return (match.group(1) or match.group(2)) if match else ""
 
 
 def _section(text: str, heading: str) -> tuple[int, int, str] | None:
@@ -87,9 +136,7 @@ def validate_handoff(text: str, assignment: Assignment, kit_root: Path) -> str:
     role = _line_value(role_section[2], "Role")
     if role != assignment.role:
         raise HandoffError("handoff role is missing or inconsistent with state")
-    profile_line = _line_value(role_section[2], "Absolute profile")
-    profile_match = _FIELD_PATH.search(profile_line or "")
-    profile = profile_match.group(1) if profile_match else ""
+    profile = _field_path(_line_value(role_section[2], "Absolute profile"))
     if profile != str(kit_root / ".claude" / "agents" / f"{assignment.role}.md"):
         raise HandoffError("handoff absolute profile is missing or inconsistent with role")
 
@@ -101,9 +148,7 @@ def validate_handoff(text: str, assignment: Assignment, kit_root: Path) -> str:
     metadata = _section(text, "Assignment metadata")
     if metadata is None:
         raise HandoffError("handoff assignment metadata section is missing")
-    receipt_line = _line_value(metadata[2], "Receipt path")
-    receipt_match = _FIELD_PATH.search(receipt_line or "")
-    if not receipt_match or receipt_match.group(1) != str(kit_root / assignment.receipt):
+    if _field_path(_line_value(metadata[2], "Receipt path")) != str(kit_root / assignment.receipt):
         raise HandoffError("handoff receipt path is missing or inconsistent with state")
 
     roots = _section(text, "Roots")
@@ -112,8 +157,7 @@ def validate_handoff(text: str, assignment: Assignment, kit_root: Path) -> str:
         if root_line is None:
             # Also accept the legacy combined `kit_root / target_root` label.
             root_line = _line_value(roots[2], "kit_root / target_root")
-        root_match = _FIELD_PATH.search(root_line or "")
-        if not root_match or root_match.group(1) != str(kit_root):
+        if _field_path(root_line) != str(kit_root):
             raise HandoffError("handoff kit_root is missing or inconsistent with state")
     return profile
 
@@ -208,17 +252,14 @@ def synchronize(text: str, assignment: Assignment, kit_root: Path) -> tuple[str,
 
 
 def write_atomic(path: Path, text: str, task_dir: Path) -> None:
-    validate_location(path, task_dir)
-    fd, temporary = tempfile.mkstemp(prefix=f".{path.name}.", dir=task_dir)
+    path = validate_location(path, task_dir)
+    atomic_write_text(path, text, within=task_dir)
+
+
+def validate_location(path: Path, task_dir: Path) -> Path:
+    """`path` when it is a direct, non-aliased file of `task_dir` (scripts/task_paths.py)."""
+
     try:
-        with os.fdopen(fd, "w", encoding="utf-8", newline="") as stream:
-            stream.write(text)
-        os.replace(temporary, path)
-    finally:
-        if os.path.exists(temporary):
-            os.unlink(temporary)
-
-
-def validate_location(path: Path, task_dir: Path) -> None:
-    if path.is_symlink() or path.parent.resolve() != task_dir.resolve():
-        raise HandoffError("handoff path is outside the task directory")
+        return task_paths.validate_task_file(path, task_dir=Path(task_dir))
+    except task_paths.TaskPathError as exc:
+        raise HandoffError(f"handoff path is outside the task directory: {exc}") from exc

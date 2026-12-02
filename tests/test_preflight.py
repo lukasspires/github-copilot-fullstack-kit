@@ -15,7 +15,9 @@ import datetime
 import subprocess
 import tempfile
 import unittest
+from contextlib import chdir
 from pathlib import Path
+from unittest import mock
 
 import scripts.state as st
 from scripts import handoff_sync, preflight
@@ -154,6 +156,58 @@ class Node1RegressionTest(unittest.TestCase):
 
 
 class PositivePreflightTest(unittest.TestCase):
+    def test_snapshot_publish_failure_leaves_node_reserved(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            fixture = _KitFixture(Path(tmp), allowlist=["Bash(git status --short)"])
+            original = fixture.state_path.read_bytes()
+            with mock.patch.object(preflight, "atomic_write_text", side_effect=OSError("disk full")):
+                with self.assertRaisesRegex(OSError, "disk full"):
+                    preflight.run_preflight(fixture.state_path, 1, kit_root=fixture.kit_root, now=AT,
+                                            which=_fake_which({"git"}), list_sessions=_no_sessions,
+                                            git_status_diff=lambda target: "clean\n")
+            self.assertEqual(fixture.state_path.read_bytes(), original)
+            self.assertFalse((fixture.task_dir / "git-before-01.txt").exists())
+
+    def test_preflight_preserves_a_reservation_added_during_git(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            fixture = _KitFixture(Path(tmp), allowlist=["Bash(git status --short)"])
+
+            def git(target):
+                def reserve(doc):
+                    st.add_assignment(doc, role="reviewer", type_="revisão", edge="revisa_direta",
+                                      predecessor=0, targets=[target + "-other"], at=AT)
+                st.update_state(fixture.state_path, reserve)
+                return "clean\n"
+
+            result = preflight.run_preflight(fixture.state_path, 1, kit_root=fixture.kit_root, now=AT,
+                                            which=_fake_which({"git"}), list_sessions=_no_sessions,
+                                            git_status_diff=git)
+            self.assertTrue(result.ok, result.reasons)
+            doc = st.read_state(fixture.state_path)
+            self.assertEqual([(a.nn, a.state) for a in doc.assignments], [(1, "prepared"), (2, "reserved")])
+            self.assertEqual(doc.task.next_nn, 3)
+
+    def test_preflight_git_failure_never_prepares(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            fixture = _KitFixture(Path(tmp), allowlist=["Bash(git status --short)"])
+
+            def run(args, **kwargs):
+                return subprocess.CompletedProcess(args, 128, stdout="", stderr="private output")
+
+            with mock.patch.object(preflight.common.subprocess, "run", side_effect=run):
+                result = preflight.run_preflight(
+                    fixture.state_path, 1, kit_root=fixture.kit_root,
+                    now=AT, which=_fake_which({"git"}), list_sessions=_no_sessions,
+                )
+
+            self.assertFalse(result.ok)
+            self.assertIn("exit 128", result.reasons[0])
+            self.assertNotIn("private output", result.reasons[0])
+            assignment = st.read_state(fixture.state_path).get_assignment(1)
+            self.assertEqual(assignment.state, "preparation_failed")
+            self.assertEqual(assignment.git_before, "")
+            self.assertFalse((fixture.task_dir / "git-before-01.txt").exists())
+
     def test_rejects_redirected_task_paths_before_handoff_write(self):
         for field in ("journal", "handoff", "receipt"):
             with self.subTest(field=field), tempfile.TemporaryDirectory() as tmp:
@@ -204,6 +258,81 @@ class PositivePreflightTest(unittest.TestCase):
                     now=AT, which=_fake_which({"git"}), list_sessions=_no_sessions,
                 )
             self.assertEqual(handoff.read_bytes(), before_handoff)
+
+    def test_symlinked_task_levels_are_refused_before_reading_state(self):
+        """Plan stage 3: confinement precedes `read_state`; `write_state` is stubbed so nothing escapes."""
+
+        for level in ("project", "tasks", "task", "state"):
+            with self.subTest(level=level), tempfile.TemporaryDirectory() as tmp:
+                fixture = _KitFixture(Path(tmp), allowlist=["Bash(git status --short)"])
+                outside = Path(tmp) / "outside"
+                outside.mkdir()
+                project = fixture.kit_root / ".agent-state" / "demo-project"
+                link = {"project": project, "tasks": project / "tasks", "task": fixture.task_dir,
+                        "state": fixture.state_path}[level]
+                link.rename(outside / link.name)
+                link.symlink_to(outside / link.name)
+                with mock.patch.object(preflight, "read_state", wraps=st.read_state) as reader, \
+                        mock.patch.object(preflight, "update_state") as writer, \
+                        mock.patch.object(preflight.handoff_sync, "write_atomic") as handoff_writer:
+                    with self.assertRaisesRegex(Exception, "symlink"):
+                        preflight.run_preflight(
+                            fixture.state_path, 1, kit_root=fixture.kit_root,
+                            now=AT, which=_fake_which({"git"}), list_sessions=_no_sessions,
+                        )
+                reader.assert_not_called()
+                writer.assert_not_called()
+                handoff_writer.assert_not_called()
+
+    def test_symlinked_git_before_fails_preparation_without_following_it(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            fixture = _KitFixture(Path(tmp), allowlist=["Bash(git status --short)"])
+            link = fixture.task_dir / "git-before-01.txt"
+            link.symlink_to(Path(tmp) / "outside" / "absent" / "git-before.txt")
+            result = preflight.run_preflight(
+                fixture.state_path, 1, kit_root=fixture.kit_root,
+                now=AT, which=_fake_which({"git"}), list_sessions=_no_sessions,
+                git_status_diff=lambda target: "clean\n",
+            )
+            self.assertFalse(result.ok)
+            self.assertTrue(any("git-before-01.txt" in r for r in result.reasons), result.reasons)
+            self.assertEqual(st.read_state(fixture.state_path).get_assignment(1).state, "preparation_failed")
+            self.assertTrue(link.is_symlink())
+
+    def test_kit_with_spaces_and_accents_prepares(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            kit = Path(tmp) / "meu kit — ação"
+            kit.mkdir()
+            fixture = _KitFixture(kit, allowlist=["Bash(git status --short)"])
+            # A path with spaces is written in backticks, as the canonical handoff does.
+            handoff = fixture.kit_root / fixture.assignment.handoff
+            handoff.write_text(handoff.read_text(encoding="utf-8").replace(f":** {kit}\n", f":** `{kit}`\n"),
+                               encoding="utf-8")
+            result = preflight.run_preflight(
+                fixture.state_path, 1, kit_root=fixture.kit_root,
+                now=AT, which=_fake_which({"git"}), list_sessions=_no_sessions,
+                git_status_diff=lambda target: "clean\n",
+            )
+            self.assertTrue(result.ok, result.reasons)
+            self.assertTrue((fixture.task_dir / "git-before-01.txt").is_file())
+
+    def test_relative_input_paths_use_the_validated_kit_for_the_snapshot(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            kit = Path(tmp) / "kit"
+            kit.mkdir()
+            with mock.patch.object(subprocess, "run"):
+                fixture = _KitFixture(kit, allowlist=["Bash(git status --short)"])
+            (Path(tmp) / "kit-alias").symlink_to("kit", target_is_directory=True)
+            with chdir(tmp):
+                result = preflight.run_preflight(
+                    fixture.state_path.relative_to(tmp), 1, kit_root=Path("kit-alias"),
+                    now=AT, which=_fake_which({"git"}), list_sessions=_no_sessions,
+                    git_status_diff=lambda target: "clean\n",
+                )
+            self.assertTrue(result.ok, result.reasons)
+            assignment = st.read_state(fixture.state_path).get_assignment(1)
+            self.assertEqual(assignment.git_before, ".agent-state/demo-project/tasks/demo-task/git-before-01.txt")
+            self.assertEqual((kit / assignment.git_before).read_text(encoding="utf-8"), "clean\n\n")
 
     def test_rejects_symlinked_handoff_file(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -410,7 +539,7 @@ class PositivePreflightTest(unittest.TestCase):
                 list_sessions=one_working_session,
             )
             self.assertFalse(result.ok)
-            self.assertTrue(any("already working" in r for r in result.reasons))
+            self.assertTrue(any("is working" in r for r in result.reasons))
 
     def test_session_that_ended_its_turn_as_working_idle_does_not_block(self):
         # F6 acceptance: a finished --bg session stayed `working`/`idle`; preflight must
@@ -427,7 +556,7 @@ class PositivePreflightTest(unittest.TestCase):
             )
             self.assertFalse(any("already working" in r for r in result.reasons), result.reasons)
 
-    def test_manager_unavailable_is_noted_not_fatal(self):
+    def test_manager_unavailable_refuses_preparation(self):
         with tempfile.TemporaryDirectory() as tmp:
             fixture = _KitFixture(Path(tmp), allowlist=["Bash(git status --short)"])
 
@@ -444,8 +573,8 @@ class PositivePreflightTest(unittest.TestCase):
                 which=_fake_which({"git"}),
                 list_sessions=unavailable,
             )
-            self.assertTrue(result.ok, result.reasons)
-            self.assertTrue(any("unavailable" in n for n in result.notes))
+            self.assertFalse(result.ok)
+            self.assertTrue(any("unavailable" in r for r in result.reasons))
 
     def test_rerun_on_non_reserved_node_raises(self):
         with tempfile.TemporaryDirectory() as tmp:

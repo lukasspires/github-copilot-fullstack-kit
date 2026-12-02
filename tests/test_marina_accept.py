@@ -63,6 +63,7 @@ class Fixture:
         self.snapshot_error: Exception | None = None
         self.manager_calls = 0
         self.projects_root = Path(tmp) / "projects"
+        self.now = AT + datetime.timedelta(minutes=5)
 
     @staticmethod
     def session(state: str, status: str, waiting: str | None = None) -> dict:
@@ -88,7 +89,7 @@ class Fixture:
 
     def deps(self) -> accept.AcceptDeps:
         return accept.AcceptDeps(list_sessions=self.list_sessions, git_snapshot=self.git_snapshot,
-                                 now=lambda: AT + datetime.timedelta(minutes=5), pid_alive=lambda pid: self.lock_alive,
+                                 now=lambda: self.now, pid_alive=lambda pid: self.lock_alive,
                                  projects_root=self.projects_root)
 
     def accept(self) -> accept.AcceptResult:
@@ -130,13 +131,12 @@ class AcceptFlowTests(unittest.TestCase):
                 seen.append((doc.get_assignment(1).state, f.git_after().exists()))
                 real_write(path, doc)
 
-            with mock.patch.object(accept, "write_state", side_effect=spy):
+            with mock.patch.object(st, "write_state", side_effect=spy):
                 result = f.accept()
             self.assertIsNone(result.refused)
             self.assertEqual(result.transitions, ["finished", "receipt_received", "receipt_validated", "accepted"])
             self.assertEqual(result.final_state, "accepted")
-            self.assertIn(("receipt_received", True), seen)
-            self.assertNotIn(("receipt_received", False), seen)
+            self.assertEqual(seen, [("accepted", True)])
             self.assertEqual(f.git_after().read_text(encoding="utf-8"),
                              "".join(f"snap {t}\n" for t in f.targets))
             a = f.node()
@@ -235,14 +235,15 @@ class AcceptRefusalTests(unittest.TestCase):
             f.lock(777)
             f.lock_alive = True
             before = f.state_path.read_bytes()
-            self._assert_untouched(f, f.accept(), before, "marina run is active (pid 777)")
+            self._assert_untouched(f, f.accept(), before,
+                                   f"legacy lock {f.task_dir / runner.LOCK_NAME} is held by live pid 777")
 
-    def test_dead_lock_does_not_refuse(self):
+    def test_dead_lock_requires_explicit_recovery(self):
         with tempfile.TemporaryDirectory() as tmp:
             f = Fixture(tmp)
             f.write_receipt()
             f.lock(777)
-            self.assertEqual(f.accept().final_state, "accepted")
+            self.assertIn("orphan run lock", f.accept().refused)
 
     def test_manager_unavailable(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -333,24 +334,17 @@ class AcceptRefusalTests(unittest.TestCase):
                 seen.append((doc.get_assignment(1).state, f.git_after().exists()))
                 real_write(path, doc)
 
-            with mock.patch.object(accept, "write_state", side_effect=spy):
+            with mock.patch.object(st, "write_state", side_effect=spy):
                 result = f.accept()
             self.assertEqual(result.final_state, "accepted")
-            self.assertEqual(seen[0], ("finished", True))
+            self.assertEqual(seen, [("accepted", True)])
 
     def test_git_after_write_failure_records_nothing(self):
         with tempfile.TemporaryDirectory() as tmp:
             f = Fixture(tmp)
             f.write_receipt()
             before = f.state_path.read_bytes()
-            real_write_text = Path.write_text
-
-            def failing(self_path, *args, **kwargs):
-                if self_path.name == "git-after-01.txt":
-                    raise OSError("disk full")
-                return real_write_text(self_path, *args, **kwargs)
-
-            with mock.patch.object(Path, "write_text", failing):
+            with mock.patch.object(accept, "atomic_write_text", side_effect=OSError("disk full")):
                 result = f.accept()
             self._assert_untouched(f, result, before, "git-after not written: disk full")
             self.assertEqual(result.final_state, "working")
@@ -367,6 +361,102 @@ class AcceptRefusalTests(unittest.TestCase):
             self.assertEqual(result.final_state, "working")
             self.assertEqual(f.state_path.read_bytes(), before)
             self.assertFalse(f.git_after().exists())
+
+
+class AcceptObservedStateParityTests(unittest.TestCase):
+    """Stage 2: accept closes a `launched` node through `status_claude.observed_state`."""
+
+    IDLE = {"working/idle": ("working", "idle"), "blocked/idle": ("blocked", "idle")}
+
+    def test_idle_on_a_launched_node_at_the_grace_boundaries(self):
+        for label, (state, status) in self.IDLE.items():
+            for offset, accepted in ((0, False), (59, False), (60, True), (61, True)):
+                with self.subTest(session=label, offset=offset), tempfile.TemporaryDirectory() as tmp:
+                    f = Fixture(tmp, state="launched")
+                    f.write_receipt()
+                    f.sessions = [f.session(state, status)]
+                    f.now = AT + datetime.timedelta(seconds=offset)
+                    before = f.state_path.read_bytes()
+                    result = f.accept()
+                    if accepted:
+                        self.assertIsNone(result.refused)
+                        self.assertEqual(result.transitions[0], "finished")
+                        self.assertEqual(result.final_state, "accepted")
+                    else:
+                        self.assertEqual(result.refused, "session idle within the launch grace")
+                        self.assertEqual((result.transitions, result.final_state), ([], "launched"))
+                        self.assertEqual(f.state_path.read_bytes(), before)
+                        self.assertFalse(f.git_after().exists())
+                        self.assertEqual(f.snapshot_calls, [])
+
+    def test_native_terminal_state_is_accepted_at_once(self):
+        for native in ("done", "failed", "stopped"):
+            with self.subTest(native=native), tempfile.TemporaryDirectory() as tmp:
+                f = Fixture(tmp, state="launched")
+                f.write_receipt()
+                f.sessions = [f.session(native, "idle")]
+                f.now = AT
+                self.assertEqual(f.accept().final_state, "accepted")
+
+    def test_idle_on_a_node_already_working_is_accepted_at_once(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            f = Fixture(tmp, state="working")
+            f.write_receipt()
+            f.sessions = [f.session("blocked", "idle")]
+            f.now = AT
+            self.assertEqual(f.accept().final_state, "accepted")
+
+    def test_launched_node_without_a_launch_timestamp_is_refused_on_idle(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            f = Fixture(tmp, state="launched")
+            f.write_receipt()
+            doc = st.read_state(f.state_path)
+            a = doc.get_assignment(1)
+            a.events = [e for e in a.events if e.to != "launched"]
+            st.write_state(f.state_path, doc)
+            f.sessions = [f.session("working", "idle")]
+            f.now = AT + datetime.timedelta(hours=1)
+            before = f.state_path.read_bytes()
+            result = f.accept()
+            self.assertEqual(result.refused, "session idle within the launch grace")
+            self.assertEqual(f.state_path.read_bytes(), before)
+
+    def test_launched_node_still_refuses_working_waiting_and_unavailable(self):
+        cases = [([Fixture.session("working", "busy")], None, "session still working"),
+                 ([Fixture.session("blocked", "waiting", "permission prompt")], None, "session still working"),
+                 ([], None, "session not found in manager"),
+                 ([Fixture.session("done", "idle")] * 2, None, "more than one session matches"),
+                 ([], common.ManagerUnavailable("down"), "native manager unavailable: down")]
+        for sessions, error, reason in cases:
+            with self.subTest(reason=reason), tempfile.TemporaryDirectory() as tmp:
+                f = Fixture(tmp, state="launched")
+                f.write_receipt()
+                f.sessions, f.manager_error = sessions, error
+                before = f.state_path.read_bytes()
+                result = f.accept()
+                self.assertEqual((result.refused, result.transitions), (reason, []))
+                self.assertEqual(f.state_path.read_bytes(), before)
+
+    def test_unavailable_platform_launched_node_skips_the_manager(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            f = Fixture(tmp, state="launched", platform="unavailable")
+            f.write_receipt()
+            f.now = AT
+            f.manager_error = common.ManagerUnavailable("should not be called")
+            self.assertEqual(f.accept().final_state, "accepted")
+            self.assertEqual(f.manager_calls, 0)
+
+    def test_terminal_acceptance_after_the_grace_is_idempotent(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            f = Fixture(tmp, state="launched")
+            f.write_receipt()
+            f.sessions = [f.session("blocked", "idle")]
+            f.now = AT + datetime.timedelta(seconds=60)
+            self.assertEqual(f.accept().final_state, "accepted")
+            before, calls = f.state_path.read_bytes(), f.manager_calls
+            result = f.accept()
+            self.assertEqual((result.transitions, result.final_state, result.refused), ([], "accepted", None))
+            self.assertEqual((f.state_path.read_bytes(), f.manager_calls), (before, calls))
 
 
 TRANSCRIPT_SID = "0123abcd-0123-4567-89ab-0123456789ab"
@@ -425,6 +515,86 @@ class AcceptUsageLimitTests(unittest.TestCase):
             self.assertIsNone(result.refused)
             self.assertEqual(result.transitions, ["receipt_missing"])
             self.assertIsNone(result.usage_limit)
+
+
+class AcceptConfinementTests(unittest.TestCase):
+    """Plan stage 3: accept validates every task file before reading or writing it.
+
+    Symlinks point at `outside/absent/...` (a missing directory), so even
+    without the check nothing could be written outside the temporary task.
+    """
+
+    def _outside(self, tmp: str) -> Path:
+        outside = Path(tmp) / "outside"
+        outside.mkdir()
+        (outside / "secret.md").write_text("secret\n", encoding="utf-8")
+        return outside
+
+    def test_symlinked_task_directory_is_refused_before_reading(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            f = Fixture(tmp)
+            outside = self._outside(tmp)
+            moved = outside / "t1"
+            f.task_dir.rename(moved)
+            f.task_dir.symlink_to(moved)
+            before = sorted(p.name for p in moved.iterdir())
+            with mock.patch.object(accept, "read_state", wraps=st.read_state) as reader, \
+                    mock.patch.object(accept, "update_state") as writer:
+                result = f.accept()
+            self.assertIn("symlink", result.refused)
+            reader.assert_not_called()
+            writer.assert_not_called()
+            self.assertEqual(sorted(p.name for p in moved.iterdir()), before)
+
+    def test_symlinked_git_after_is_refused_without_transition(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            f = Fixture(tmp)
+            outside = self._outside(tmp)
+            f.write_receipt()
+            f.git_after().symlink_to(outside / "absent" / "git-after-01.txt")
+            with mock.patch.object(accept, "update_state") as writer:
+                result = f.accept()
+            self.assertIn("git-after", result.refused)
+            writer.assert_not_called()
+            self.assertEqual(f.node().state, "working")
+            self.assertTrue(f.git_after().is_symlink())
+
+    def test_receipt_path_from_state_outside_the_task_is_never_read(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            f = Fixture(tmp)
+            self._outside(tmp)
+            doc = st.read_state(f.state_path)
+            doc.get_assignment(1).receipt = "../outside/secret.md"
+            st.write_state(f.state_path, doc)
+            with mock.patch.object(accept.receipt_lint, "lint_file") as lint, \
+                    mock.patch.object(accept, "update_state") as writer:
+                result = f.accept()
+            self.assertIn("canonical task location", result.refused)
+            lint.assert_not_called()
+            writer.assert_not_called()
+
+    def test_symlinked_receipt_is_refused(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            f = Fixture(tmp)
+            outside = self._outside(tmp)
+            (f.kit / f.a.receipt).symlink_to(outside / "secret.md")
+            with mock.patch.object(accept.receipt_lint, "lint_file") as lint:
+                result = f.accept()
+            self.assertIsNotNone(result.refused)
+            lint.assert_not_called()
+            self.assertEqual(f.node().state, "working")
+
+    def test_kit_with_spaces_and_accents_is_accepted(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            spaced = Path(tmp) / "meu kit — ação"
+            spaced.mkdir()
+            f = Fixture(str(spaced), role="reviewer")
+            f.write_receipt(verdict="PASS")
+            result = f.accept()
+            self.assertIsNone(result.refused, result.refused)
+            self.assertEqual(result.transitions, ["finished", "receipt_received", "receipt_validated", "accepted"])
+            self.assertEqual(f.node().state, "accepted")
+            self.assertEqual(f.node().receipt_summary.verdict, "PASS")
 
 
 if __name__ == "__main__":

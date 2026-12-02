@@ -18,6 +18,7 @@ from __future__ import annotations
 import dataclasses
 import hashlib
 import json
+import os
 import re
 import shutil
 import subprocess
@@ -57,7 +58,7 @@ def looks_like_secret(text: str) -> bool:
 # --------------------------------------------------------------------------
 
 
-_PROFILE_PATH_AFTER_WORD_RE = re.compile(r"(?:^|(?<=[\s`\"'(]))(/[^\s`\"')]+)")
+_PROFILE_PATH_AFTER_WORD_RE = re.compile(r"`(/[^`\r\n]+)`|(?:^|(?<=[\s`\"'(]))(/[^\s`\"')]+)")
 
 
 def extract_profile_path(text: str) -> str | None:
@@ -90,7 +91,7 @@ def extract_profile_path(text: str) -> str | None:
             continue
         match = _PROFILE_PATH_AFTER_WORD_RE.search(line[idx:])
         if match:
-            return match.group(1)
+            return match.group(1) or match.group(2)
     return None
 
 
@@ -142,58 +143,109 @@ def normalize_risk_title(raw_title: str) -> str:
 # --------------------------------------------------------------------------
 
 
-def _run_git(args: list[str], *, cwd: str, timeout: int) -> str:
-    proc = subprocess.run(
-        ["git", *args],
-        cwd=cwd,
-        capture_output=True,
-        text=True,
-        timeout=timeout,
-        check=False,
-    )
-    return proc.stdout
-
-
 class GitCommandFailed(RuntimeError):
-    """A read-only git command exited non-zero; never read its output as a clean state."""
+    """Git evidence could not be captured reliably."""
 
 
-def _run_git_checked(args: list[str], *, cwd: str, timeout: int) -> str:
+def _git_failure(args: list[str], target: str, reason: str) -> GitCommandFailed:
+    return GitCommandFailed(f"git {' '.join(args)} failed in {target!r} ({reason})")
+
+
+def _run_git_checked(args: list[str], *, cwd: str, timeout: int) -> bytes:
     proc = subprocess.run(
         ["git", *args],
         cwd=cwd,
         capture_output=True,
-        text=True,
         timeout=timeout,
         check=False,
     )
     if proc.returncode != 0:
-        raise GitCommandFailed(f"git {' '.join(args)} failed in {cwd} (exit {proc.returncode}): {proc.stderr.strip()[:200]}")
+        raise _git_failure(args, cwd, f"exit {proc.returncode}")
     return proc.stdout
 
 
-def _untracked_paths(status_z: str) -> list[str]:
-    """Untracked paths from `git status --porcelain=v1 -z --untracked-files=all`, sorted."""
+def _git_output(args: list[str], target: str, timeout: int, runner: Callable[..., str | bytes]) -> bytes:
+    try:
+        output = runner(args, cwd=target, timeout=timeout)
+        # Existing injected runners may still supply text.
+        return output.encode("utf-8") if isinstance(output, str) else output
+    except subprocess.TimeoutExpired:
+        raise _git_failure(args, target, f"timed out after {timeout}s") from None
+    except subprocess.CalledProcessError as exc:
+        raise _git_failure(args, target, f"exit {exc.returncode}") from None
+    except OSError as exc:
+        raise _git_failure(args, target, f"could not run command, errno {exc.errno}") from None
+    except UnicodeError:
+        raise _git_failure(args, target, "invalid UTF-8 output") from None
 
-    entries = status_z.split("\0")
-    untracked: list[str] = []
-    index = 0
-    while index < len(entries):
-        entry = entries[index]
-        if entry.startswith("?? "):
-            untracked.append(entry[3:])
-        elif entry[:1] in ("R", "C"):
-            index += 1  # a rename/copy entry is followed by its source path
-        index += 1
-    return sorted(untracked)
+
+def _git_text(
+    args: list[str], target: str, timeout: int, runner: Callable[..., str | bytes],
+    *, escape_path_bytes: bool = False,
+) -> str:
+    output = _git_output(args, target, timeout, runner)
+    try:
+        text = output.decode("utf-8")
+    except UnicodeDecodeError:
+        if escape_path_bytes:
+            # core.quotePath=false can expose raw path bytes in status and stat.
+            payload = json.dumps(output.decode("utf-8", "surrogateescape"))
+            return "# Git output is a JSON string (parse, then encode UTF-8 with surrogateescape)\n" + payload + "\n"
+        raise _git_failure(args, target, "invalid UTF-8 output") from None
+    # Match the previous text-mode line endings for human-readable Git output.
+    return text.replace("\r\n", "\n").replace("\r", "\n")
+
+
+_GIT_PATH_ESCAPES = "# Git paths from porcelain -z are JSON strings (parse, then encode UTF-8 with surrogateescape)\n"
+
+
+def _git_status_entries(
+    target: str, timeout: int, runner: Callable[..., str | bytes],
+) -> tuple[list[tuple[str, str]], bool]:
+    """Split porcelain metadata from paths, including rename/copy source records."""
+
+    args = ["status", "--porcelain=v1", "-z", "--untracked-files=all"]
+    output = _git_output(args, target, timeout, runner)
+    entries = []
+    source_path = False
+    for entry in filter(None, output.split(b"\0")):
+        if source_path:
+            entries.append(("", entry.decode("utf-8", "surrogateescape")))
+            source_path = False
+            continue
+        try:
+            prefix = entry[:3].decode("utf-8")
+        except UnicodeDecodeError:
+            raise _git_failure(args, target, "invalid UTF-8 output") from None
+        entries.append((prefix, entry[3:].decode("utf-8", "surrogateescape")))
+        source_path = any(code in "RC" for code in prefix[:2])
+    escaped = any(re.search("[\udc80-\udcff]", path) for _, path in entries)
+    return entries, escaped
+
+
+def _untracked_paths(entries: list[tuple[str, str]]) -> list[str]:
+    return sorted(path for prefix, path in entries if prefix == "?? ")
+
+
+def _hash_untracked(target: str, name: str, read_bytes: Callable[[Path], bytes] | None) -> str:
+    path = Path(target) / os.fsdecode(name.encode("utf-8", "surrogateescape"))
+    if read_bytes is not None:
+        return hashlib.sha256(read_bytes(path)).hexdigest()
+    digest = hashlib.sha256()
+    with path.open("rb") as stream:
+        while chunk := stream.read(1024 * 1024):
+            digest.update(chunk)
+        # The open descriptor can still be read after the path is deleted.
+        path.stat()
+    return digest.hexdigest()
 
 
 def git_status_diff(
     target: str,
     *,
     timeout: int = 15,
-    runner: Callable[..., str] = _run_git,
-    read_bytes: Callable[[Path], bytes] = Path.read_bytes,
+    runner: Callable[..., str | bytes] = _run_git_checked,
+    read_bytes: Callable[[Path], bytes] | None = None,
 ) -> str:
     """Read-only `git status --short --untracked-files=all` + `git diff --stat` for one target.
 
@@ -205,25 +257,32 @@ def git_status_diff(
     unreadable file is listed as `unreadable`, never skipped silently.
     """
 
-    status = runner(["status", "--short", "--untracked-files=all"], cwd=target, timeout=timeout)
-    diff_stat = runner(["diff", "--stat"], cwd=target, timeout=timeout)
-    status_z = runner(["status", "--porcelain=v1", "-z", "--untracked-files=all"], cwd=target, timeout=timeout)
+    status = _git_text(
+        ["status", "--short", "--untracked-files=all"], target, timeout, runner, escape_path_bytes=True,
+    )
+    diff_stat = _git_text(["diff", "--stat"], target, timeout, runner, escape_path_bytes=True)
+    entries, escaped = _git_status_entries(target, timeout, runner)
+    display_path = json.dumps if escaped else str
     hashes = []
-    for path in _untracked_paths(status_z):
+    for path in _untracked_paths(entries):
         try:
-            digest = hashlib.sha256(read_bytes(Path(target) / path)).hexdigest()
+            digest = _hash_untracked(target, path, read_bytes)
         except OSError:
             digest = "unreadable"
-        hashes.append(f"{digest}  {path}\n")
-    return f"# git status --short --untracked-files=all\n{status}\n# git diff --stat\n{diff_stat}# untracked sha256\n" + "".join(hashes)
+        hashes.append(f"{digest}  {display_path(path)}\n")
+    return (
+        (_GIT_PATH_ESCAPES if escaped else "")
+        + f"# git status --short --untracked-files=all\n{status}\n# git diff --stat\n{diff_stat}# untracked sha256\n"
+        + "".join(hashes)
+    )
 
 
 def git_snapshot(
     target: str,
     *,
     timeout: int = 15,
-    runner: Callable[..., str] = _run_git_checked,
-    read_bytes: Callable[[Path], bytes] = Path.read_bytes,
+    runner: Callable[..., str | bytes] = _run_git_checked,
+    read_bytes: Callable[[Path], bytes] | None = None,
 ) -> str:
     """Read-only snapshot that changes whenever tracked or untracked content does.
 
@@ -232,26 +291,32 @@ def git_snapshot(
     diff against HEAD, and the sha256 of each untracked file's bytes. Used by
     `marina run`'s Git gate between writers (F4 plan, decision 4). `-z`
     keeps paths unquoted (accented names included), and a failing git
-    command raises `GitCommandFailed` instead of yielding an empty, equal
-    snapshot that would let a writer through.
+    command or unreadable untracked file raises `GitCommandFailed`.
     """
 
-    status = runner(["status", "--porcelain=v1", "-z", "--untracked-files=all"], cwd=target, timeout=timeout)
-    diff = runner(["diff", "HEAD", "--binary"], cwd=target, timeout=timeout)
-    entries = status.split("\0")
-    hashes = [f"{hashlib.sha256(read_bytes(Path(target) / path)).hexdigest()}  {path}" for path in _untracked_paths(status)]
-    readable_status = "\n".join(e for e in entries if e)
+    entries, escaped = _git_status_entries(target, timeout, runner)
+    display_path = json.dumps if escaped else str
+    diff = _git_output(["diff", "HEAD", "--binary"], target, timeout, runner)
+    hashes = []
+    for path in _untracked_paths(entries):
+        try:
+            digest = _hash_untracked(target, path, read_bytes)
+        except OSError as exc:
+            raise GitCommandFailed(f"could not hash untracked file in {target!r} (errno {exc.errno})") from None
+        hashes.append(f"{digest}  {display_path(path)}\n")
+    readable_status = "\n".join(prefix + display_path(path) for prefix, path in entries)
     return (
-        f"# git status --porcelain=v1 -z --untracked-files=all\n{readable_status}\n"
-        f"# git diff HEAD --binary sha256\n{hashlib.sha256(diff.encode('utf-8')).hexdigest()}\n"
-        "# untracked sha256\n" + "".join(f"{line}\n" for line in hashes)
+        (_GIT_PATH_ESCAPES if escaped else "")
+        + f"# git status --porcelain=v1 -z --untracked-files=all\n{readable_status}\n"
+        f"# git diff HEAD --binary sha256\n{hashlib.sha256(diff).hexdigest()}\n"
+        "# untracked sha256\n" + "".join(hashes)
     )
 
 
-def git_current_branch(target: str, *, timeout: int = 15, runner: Callable[..., str] = _run_git_checked) -> str:
+def git_current_branch(target: str, *, timeout: int = 15, runner: Callable[..., str | bytes] = _run_git_checked) -> str:
     """Read-only `git rev-parse --abbrev-ref HEAD` for one target."""
 
-    return runner(["rev-parse", "--abbrev-ref", "HEAD"], cwd=target, timeout=timeout).strip()
+    return _git_text(["rev-parse", "--abbrev-ref", "HEAD"], target, timeout, runner).strip()
 
 
 # --------------------------------------------------------------------------

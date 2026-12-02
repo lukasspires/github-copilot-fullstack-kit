@@ -12,7 +12,9 @@ exactly `session_id`, `pid` and `at`, and only when:
 
 - `CLAUDE_CODE_AGENT` is `marina`;
 - `CLAUDE_CODE_SESSION_ID` is a UUID;
-- the project slug matches `^[a-z0-9-]+$` and `.agent-state/<project>/` exists.
+- the project slug matches `^[a-z0-9-]+$` and `.agent-state/<project>/` exists;
+- neither `.agent-state`, the project directory nor `coordinator.toml` is a
+  symlink (scripts/task_paths.py; `load` then answers `None`).
 
 `pid` is the MCP server's parent process, the session itself. No other
 environment variable is ever read into the file. The write is atomic (a
@@ -32,6 +34,8 @@ import tomllib
 from pathlib import Path
 from typing import Mapping
 
+from scripts import task_paths
+
 FILE_NAME = "coordinator.toml"
 COORDINATOR_AGENT = "marina"
 _SESSION_ID_RE = re.compile(r"^[0-9a-f-]{36}$")
@@ -50,6 +54,13 @@ def path_for(kit_root: str | Path, project: str) -> Path:
     return Path(kit_root) / ".agent-state" / project / FILE_NAME
 
 
+def _checked_path(kit_root: str | Path, project: str) -> Path:
+    """`path_for` after confinement: no symlinked `.agent-state`, project or file (TaskPathError)."""
+
+    project_dir = task_paths.project_directory(kit_root, project)
+    return task_paths.validate_task_file(project_dir / FILE_NAME, task_dir=project_dir)
+
+
 def _valid_pid(value: object) -> bool:
     return isinstance(value, int) and not isinstance(value, bool) and value > 0
 
@@ -60,9 +71,9 @@ def load(kit_root: str | Path, project: str) -> Coordinator | None:
     if not isinstance(project, str) or not _SLUG_RE.fullmatch(project):
         return None
     try:
-        with path_for(kit_root, project).open("rb") as stream:
+        with _checked_path(kit_root, project).open("rb") as stream:
             data = tomllib.load(stream)
-    except (OSError, ValueError):  # tomllib.TOMLDecodeError and UnicodeDecodeError are ValueErrors
+    except (OSError, ValueError):  # TaskPathError, TOMLDecodeError and UnicodeDecodeError are ValueErrors
         return None
     if set(data) != _KEYS:
         return None
@@ -97,7 +108,11 @@ def register(
         return False
     if not isinstance(project, str) or not _SLUG_RE.fullmatch(project):
         return False
-    project_dir = Path(kit_root) / ".agent-state" / project
+    try:
+        path = _checked_path(kit_root, project)
+    except task_paths.TaskPathError:
+        return False
+    project_dir = path.parent
     if not project_dir.is_dir():
         return False
     pid = os.getppid() if ppid is None else ppid
@@ -114,7 +129,7 @@ def register(
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as stream:
             stream.write(_render(session_id, pid, at))
-        os.replace(tmp, path_for(kit_root, project))
+        os.replace(tmp, path)
     finally:
         if os.path.exists(tmp):
             os.unlink(tmp)

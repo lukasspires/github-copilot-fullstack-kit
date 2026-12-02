@@ -37,9 +37,16 @@ Stop hook `scripts/marina/__main__.py hook require-receipt`, which keeps the
 session open until its receipt passes receipt-lint. The child's stdin is
 always closed: a `claude` child reads inherited stdin and acts on it.
 
+An attempt that is not confirmed (timeout, OS/decoding error, non-zero
+exit or no printed id) is recorded as `uncertain` at the injected `now`,
+never retried, with only a bounded `diagnose_launch` indicator — never
+stderr, stdout, argv or the environment.
+
 Runtime write scope: `--state`'s `state.toml` (native.* + one event) and
 the handoff metadata, inside `.agent-state/<project>/tasks/<task>/` — never `scripts/`, `tests/`,
-or a target repository.
+or a target repository. Plan stage 3: `--state` must be the canonical
+task's `state.toml` (scripts/task_paths.py), checked before it is read;
+a refusal is a failed `LaunchResult`, with nothing read, written or emitted.
 """
 
 from __future__ import annotations
@@ -53,15 +60,27 @@ import re
 import shlex
 import subprocess
 import sys
+import tomllib
+import uuid
 from pathlib import Path
 from typing import Callable
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
-from scripts import common, handoff_sync, preflight
+from scripts import admission, common, gate, handoff_sync, preflight, task_paths
 from scripts.preflight import PreflightResult
-from scripts.state import append_event, read_state, write_state
+from scripts.locks import LockUnavailable, admission_lock, run_guard
+from scripts.state import Assignment, StateDoc, append_event, read_state, update_state
 from scripts.state.model import StateError, mode_for_role
+
+INTENT_PREFIX = "launch intent="
+
+
+def has_launch_intent(assignment: Assignment) -> bool:
+    return bool(assignment.events and assignment.events[-1].by == "launch-claude"
+                and assignment.events[-1].to == "uncertain"
+                and assignment.events[-1].note.startswith(INTENT_PREFIX))
+
 
 CANONICAL_PROMPT = "Act as {role}. Read {profile} and {handoff}, then execute the assignment."
 
@@ -274,6 +293,53 @@ def extract_short_id(stdout: str) -> str | None:
     return match.group(0) if match else None
 
 
+DIAGNOSTIC_LIMIT = 200
+
+# stderr is untrusted text: a recognizable message maps to a fixed
+# description (no path, payload or raw byte is ever echoed); anything else
+# is reported only as `stderr=present|empty`.
+_KNOWN_STDERR: tuple[tuple[re.Pattern[str], str], ...] = (
+    (re.compile(r"not\s+trusted|untrusted|trust\s+(?:this|the)\s+(?:folder|director)", re.IGNORECASE),
+     "added directory not trusted"),
+    (re.compile(r"usage\s+limit|rate\s+limit", re.IGNORECASE), "usage or rate limit reported"),
+    (re.compile(r"not\s+logged\s+in|log\s*in\s+required|authenticat", re.IGNORECASE), "authentication required"),
+    (re.compile(r"unknown\s+option|unrecognized\s+(?:option|argument)|invalid\s+option", re.IGNORECASE),
+     "CLI rejected an option"),
+)
+
+
+def _stderr_indicator(stderr: object) -> str:
+    if not isinstance(stderr, str) or not stderr.strip():
+        return "stderr=empty"
+    for pattern, description in _KNOWN_STDERR:
+        if pattern.search(stderr):
+            return f"stderr: {description}"
+    return "stderr=present"
+
+
+def diagnose_launch(*, returncode: int | None = None, stderr: object = None,
+                    exc: BaseException | None = None, timeout: int | None = None) -> str:
+    """A bounded, sanitized diagnostic of an unconfirmed launch.
+
+    Only enumerated indicators: exception class, errno, timeout, exit code
+    and a fixed stderr description. Never `str(exc)`, stdout, argv or the
+    environment — they may carry paths, payloads or credentials.
+    """
+
+    if isinstance(exc, subprocess.TimeoutExpired):
+        text = f"timeout={timeout}s"
+    elif exc is not None:
+        text = f"error={type(exc).__name__}"
+        errno = getattr(exc, "errno", None)
+        if isinstance(errno, int):
+            text += f" errno={errno}"
+    else:
+        text = f"exit={returncode}"
+        if returncode != 0:
+            text += f"; {_stderr_indicator(stderr)}"
+    return text[:DIAGNOSTIC_LIMIT]
+
+
 @dataclasses.dataclass
 class LaunchResult:
     ok: bool
@@ -294,6 +360,7 @@ def run_launch(
     read_text: Callable[[Path], str] = lambda p: p.read_text(encoding="utf-8"),
     extra_args: list[str] | None = None,
     timeout: int = 30,
+    list_sessions: Callable[[], list[dict]] | None = None,
     now: Callable[[], datetime.datetime] = lambda: datetime.datetime.now().astimezone(),
 ) -> LaunchResult:
     """Run `preflight` (fail-fast), then build+launch at most one session.
@@ -304,22 +371,44 @@ def run_launch(
     """
 
     kit_root = Path(kit_root)
+    # Confinement (plan stage 3) precedes reading the state itself.
+    try:
+        task_dir = handoff_sync.canonical_task_dir(state_path, kit_root)
+    except handoff_sync.HandoffError as exc:
+        return LaunchResult(ok=False, argv=None, reasons=[str(exc)])
+    state_path, kit_root = task_dir / task_paths.STATE_FILE, task_dir.parents[3]
+    try:
+        with run_guard(task_dir):
+            return _launch_locked(state_path, nn, kit_root=kit_root, task_dir=task_dir, run_preflight=run_preflight,
+                                  run_subprocess=run_subprocess, read_text=read_text, extra_args=extra_args,
+                                  timeout=timeout, list_sessions=list_sessions or common.list_manager_sessions, now=now)
+    except LockUnavailable as exc:
+        return LaunchResult(ok=False, argv=None, reasons=[str(exc)])
+
+
+def _launch_locked(state_path, nn, *, kit_root, task_dir, run_preflight, run_subprocess, read_text, extra_args,
+                   timeout, list_sessions, now):
     doc = read_state(state_path)
     assignment = doc.get_assignment(nn)
     try:
-        handoff_sync.validate_task_paths(state_path, doc, assignment, kit_root)
+        task_dir = handoff_sync.validate_task_paths(state_path, doc, assignment, kit_root)
     except handoff_sync.HandoffError as exc:
         return LaunchResult(ok=False, argv=None, reasons=[str(exc)])
+    if assignment.native.platform != "claude":
+        return LaunchResult(ok=False, argv=None, reasons=["manual fallback reservations cannot launch a Claude session"])
 
     pre_result: PreflightResult | None = None
     if assignment.state == "reserved":
-        pre_result = run_preflight(state_path, nn, kit_root=kit_root)
+        try:
+            pre_result = run_preflight(state_path, nn, kit_root=kit_root)
+        except (StateError, handoff_sync.HandoffError, task_paths.TaskPathError, OSError) as exc:
+            return LaunchResult(ok=False, argv=None, reasons=[str(exc)])
         if not pre_result.ok:
             return LaunchResult(ok=False, argv=None, reasons=["preflight -> preparation_failed"] + pre_result.reasons, preflight_result=pre_result)
         doc = read_state(state_path)
         assignment = doc.get_assignment(nn)
         try:
-            handoff_sync.validate_task_paths(state_path, doc, assignment, kit_root)
+            task_dir = handoff_sync.validate_task_paths(state_path, doc, assignment, kit_root)
         except handoff_sync.HandoffError as exc:
             return LaunchResult(ok=False, argv=None, reasons=[str(exc)], preflight_result=pre_result)
 
@@ -329,17 +418,29 @@ def run_launch(
             preflight_result=pre_result,
         )
 
+    if assignment.native.platform != "claude" or assignment.native.id:
+        return LaunchResult(ok=False, argv=None, reasons=[f"nn={nn} has incompatible native launch metadata"],
+                            preflight_result=pre_result)
+
+    sessions, manager_error = gate.collect_sessions(list_sessions)
+    evidence = gate.check_existing_node(state_path, doc, assignment, kit_root=kit_root,
+                                        sessions=sessions, manager_error=manager_error)
+    if not evidence.allowed:
+        return LaunchResult(ok=False, argv=None, reasons=evidence.reasons, preflight_result=pre_result)
+
     handoff_path = kit_root / assignment.handoff
-    handoff_text = read_text(handoff_path)
-    notes: list[str] = []
     try:
-        handoff_sync.validate_location(handoff_path, Path(state_path).parent)
+        handoff_sync.validate_location(handoff_path, task_dir)
+    except handoff_sync.HandoffError as exc:
+        return LaunchResult(ok=False, argv=None, reasons=[str(exc)], preflight_result=pre_result)
+    handoff_text = read_text(handoff_path)
+    notes = evidence.notes
+    try:
         profile = handoff_sync.validate_handoff(handoff_text, assignment, kit_root)
         if profile != str(kit_root / ".claude" / "agents" / f"{assignment.role}.md"):
             raise LaunchRefused("handoff does not name the Claude profile for this role")
         synchronized, sync_fields = handoff_sync.synchronize(handoff_text, assignment, kit_root)
         if sync_fields:
-            handoff_sync.write_atomic(handoff_path, synchronized, handoff_path.parent)
             notes.append(f"synchronized handoff fields: {', '.join(sync_fields)}")
         handoff_data = HandoffData(
             task=doc.task.slug, role=assignment.role, nn=assignment.nn,
@@ -356,36 +457,96 @@ def run_launch(
     except (LaunchRefused, handoff_sync.HandoffError) as exc:
         return LaunchResult(ok=False, argv=None, reasons=[str(exc)], preflight_result=pre_result, notes=notes)
 
-    proc = run_subprocess(argv, capture_output=True, text=True, timeout=timeout, check=False, stdin=subprocess.DEVNULL)
-    session_id = extract_short_id(proc.stdout) if proc.returncode == 0 else None
+    intent = INTENT_PREFIX + uuid.uuid4().hex
+    sync_note = f"; synchronized: {', '.join(sync_fields)}" if sync_fields else ""
 
+    def claim(fresh: StateDoc) -> Assignment:
+        current = fresh.get_assignment(nn)
+        if fresh.task.created_at != doc.task.created_at or current != assignment:
+            raise LaunchRefused(f"nn={nn} changed before launch; reconcile from current state")
+        handoff_sync.validate_task_paths(state_path, fresh, current, kit_root)
+        if handoff_path.read_text(encoding="utf-8") != handoff_text:
+            raise LaunchRefused(f"handoff for nn={nn} changed before launch")
+        if sync_fields:
+            handoff_sync.write_atomic(handoff_path, synchronized, task_dir)
+        append_event(current, "uncertain", by="launch-claude", note=intent + sync_note, at=at)
+        fresh.task.updated_at = at
+        return current
+
+    try:
+        # A reconciler must see all intents published before checking possible
+        # owners. Release L2 before the native command starts.
+        with admission_lock(kit_root):
+            at = now()
+            claimed = update_state(state_path, claim)
+    except (LaunchRefused, StateError, handoff_sync.HandoffError, task_paths.TaskPathError, OSError) as exc:
+        return LaunchResult(ok=False, argv=None, reasons=[str(exc)], preflight_result=pre_result, notes=notes)
+
+    # The intent is durable before any subprocess can be emitted. A crash leaves
+    # the node in uncertain and a competing invocation cannot claim it again.
+    session_id: str | None = None
+    try:
+        proc = run_subprocess(argv, capture_output=True, text=True, timeout=timeout, check=False, stdin=subprocess.DEVNULL)
+        if proc.returncode == 0 and isinstance(proc.stdout, str):
+            session_id = extract_short_id(proc.stdout)
+        diagnostic = diagnose_launch(returncode=proc.returncode, stderr=proc.stderr)
+    except Exception as exc:  # noqa: BLE001 — every failure after emission is uncertain
+        diagnostic = diagnose_launch(exc=exc, timeout=timeout)
+
+    completed_at = now() if session_id else at
+    identities = (session_id,) if session_id else ()
     if session_id:
-        sync_note = f"; synchronized: {', '.join(sync_fields)}" if sync_fields else ""
-        append_event(
-            assignment, "launched", by="launch-claude",
-            note=f"id={session_id}; write_rules={write_rule_count}{sync_note}", at=now(),
-        )
-        assignment.native.platform = "claude"
-        assignment.native.id = session_id
-        write_state(state_path, doc)
-        return LaunchResult(ok=True, argv=argv, reasons=[], session_id=session_id, preflight_result=pre_result, notes=notes)
+        for session in sessions or []:
+            if session.get("id") == session_id:
+                identities += admission.manager_session_identities(session)
 
-    append_event(
-        assignment,
-        "uncertain",
-        by="launch-claude",
-        note=f"command emitted; no id confirmed (exit={proc.returncode})" +
-             (f"; synchronized: {', '.join(sync_fields)}" if sync_fields else ""),
-    )
-    write_state(state_path, doc)
+    def complete(fresh: StateDoc, peers: list[StateDoc]) -> str:
+        current = fresh.get_assignment(nn)
+        if fresh.task.created_at != doc.task.created_at:
+            return "task changed during launch"
+        handoff_sync.validate_task_paths(state_path, fresh, current, kit_root)
+        if session_id:
+            owner = admission.session_owner_conflict(fresh, peers, nn, identities)
+            if owner:
+                return owner
+        if current != claimed:
+            # A positive manager reconciliation can confirm this same ID first.
+            if (session_id and current.native.id == session_id and current.state == "launched"
+                    and current.events[:-1] == claimed.events):
+                return ""
+            return "assignment changed during launch"
+        if session_id:
+            append_event(current, "launched", by="launch-claude",
+                         note=f"id={session_id}; write_rules={write_rule_count}{sync_note}", at=completed_at)
+            current.native.id = session_id
+            fresh.task.updated_at = completed_at
+        else:
+            current.events[-1].note = f"{intent}; command emitted; no id confirmed ({diagnostic}){sync_note}"
+        return ""
+
+    try:
+        if session_id:
+            refusal = admission.update_session_claim(state_path, kit_root=kit_root, mutate=complete)
+        else:
+            refusal = update_state(state_path, lambda fresh: complete(fresh, []))
+    except (StateError, handoff_sync.HandoffError, task_paths.TaskPathError, OSError,
+            tomllib.TOMLDecodeError, UnicodeError, TypeError, KeyError, AttributeError) as exc:
+        refusal = f"state persistence failed ({type(exc).__name__})"
+    if refusal:
+        outcome = f"captured id={session_id}" if session_id else diagnostic
+        return LaunchResult(ok=False, argv=argv, session_id=session_id, preflight_result=pre_result, notes=notes,
+                            reasons=[f"launch result could not be recorded ({outcome}): {refusal}; "
+                                     "reconcile manually with the native manager"])
+    if session_id:
+        return LaunchResult(ok=True, argv=argv, reasons=[], session_id=session_id, preflight_result=pre_result, notes=notes)
     return LaunchResult(
         ok=False,
         argv=argv,
-        reasons=[f"no session id captured (exit={proc.returncode}); recorded as uncertain, not launched"],
+        reasons=[f"no session id captured ({diagnostic}); recorded as uncertain, not launched; "
+                 "reconcile with the native manager before any replacement"],
         preflight_result=pre_result,
         notes=notes,
     )
-
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="launch-claude", description="prepared -> launched | uncertain (Claude).")
@@ -396,7 +557,7 @@ def main(argv: list[str] | None = None) -> int:
 
     try:
         result = run_launch(args.state, args.nn, kit_root=args.kit_root)
-    except (StateError, FileNotFoundError) as exc:
+    except (StateError, OSError) as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 2
 

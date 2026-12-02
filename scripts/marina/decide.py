@@ -57,7 +57,8 @@ import dataclasses
 from datetime import datetime as DateTime, timedelta, timezone
 
 from scripts.gate import find_fail_review_chain
-from scripts.marina import usage_limit
+from scripts.marina import closing, usage_limit
+from scripts.marina.closing import closed_state as closed_state
 from scripts.marina.envelope import WRITER_STAGE_EDGES, Envelope, node_scope
 from scripts.state import Assignment, ReceiptSummary, StateDoc, effective_edge
 
@@ -78,21 +79,6 @@ REOPEN_BY = "marina-run"
 REOPEN_NOTE_PREFIX = "usage_limit: substitui "
 # Writers of a usage-limit note the run may act on (`marina run`, `marina accept`).
 _LIMIT_NOTE_WRITERS = ("marina-run", "marina-accept")
-_CLOSED_BY_STATUS = {
-    "done": "accepted",
-    "pending": "closed_pending",
-    "needs_input": "closed_needs_input",
-    "blocked": "closed_blocked",
-}
-
-
-def closed_state(status: str) -> str:
-    """The G2 state that closes a validated node whose receipt has `status`.
-
-    Shared by `marina run` and `marina accept`; `KeyError` for an unknown status.
-    """
-
-    return _CLOSED_BY_STATUS[status]
 
 
 class MissingObservation(ValueError):
@@ -123,7 +109,7 @@ class Observations:
     branches: dict[str, str]
     envelope_errors: tuple[str, ...] = ()
     receipt_exists: bool | None = None
-    receipt_lint: tuple[tuple[str, ...], ReceiptSummary] | None = None
+    receipt_lint: tuple[tuple[str, ...], ReceiptSummary | None] | None = None
     manager_match: str | None = None
     notified: bool = False
     judge_calls_used: int = 0
@@ -445,6 +431,25 @@ def _after_usage_limit(doc: StateDoc, env: Envelope, current: Assignment, limit:
     return Decision("launch", node=node, reason=note, resets_at=limit.resets_at)
 
 
+def _close_once(current: Assignment, obs: Observations) -> Decision:
+    lint = None
+    if current.state == "receipt_received" and obs.receipt_lint is not None:
+        errors, summary = obs.receipt_lint
+        lint = (list(errors), summary)
+    # Manager observations are already recorded by the runner before this decision.
+    plan = closing.plan_close(
+        current, observed=None, session=None, receipt_exists=obs.receipt_exists,
+        lint=lint, usage_limit=obs.usage_limit, now=obs.now or DateTime.min,
+    )
+    if plan.steps:
+        step = plan.steps[0]
+        return Decision("transition", nn=current.nn, to=step.to, reason=step.note, receipt_summary=step.summary)
+    if plan.refusal:
+        return _stop("receipt_summary_missing")
+    needed = "receipt_exists" if current.state == "finished" else "receipt_lint"
+    raise MissingObservation(f"nn={current.nn} {current.state}: {needed} is required")
+
+
 def _decide_for_state(doc: StateDoc, env: Envelope, current: Assignment, obs: Observations) -> Decision:
     state, nn = current.state, current.nn
     if state in ("reserved", "prepared"):
@@ -459,28 +464,12 @@ def _decide_for_state(doc: StateDoc, env: Envelope, current: Assignment, obs: Ob
         if obs.manager_match == "absent":
             return Decision("transition", nn=nn, to="abandoned")
         return Decision("wait")
-    if state == "finished":
-        if obs.receipt_exists is None:
-            raise MissingObservation(f"nn={nn} finished: receipt_exists is required")
-        if obs.receipt_exists:
-            return Decision("transition", nn=nn, to="receipt_received")
-        return Decision("transition", nn=nn, to="receipt_missing", reason=usage_limit.with_note("", obs.usage_limit))
-    if state == "receipt_received":
-        if obs.receipt_lint is None:
-            raise MissingObservation(f"nn={nn} receipt_received: receipt_lint is required")
-        errors, summary = obs.receipt_lint
-        if errors:
-            return Decision("transition", nn=nn, to="receipt_invalid",
-                            reason=usage_limit.with_note(errors[0], obs.usage_limit))
-        return Decision("transition", nn=nn, to="receipt_validated", receipt_summary=summary)
+    if state in closing.RECEIPT_STATES:
+        return _close_once(current, obs)
     if state in _REPLACEABLE:
         limit = recorded_usage_limit(current)
         if limit is not None:
             return _after_usage_limit(doc, env, current, limit, obs)
-    if state == "receipt_validated":
-        if current.receipt_summary is None:
-            return _stop("receipt_summary_missing")
-        return Decision("transition", nn=nn, to=closed_state(current.receipt_summary.status))
     if state == "accepted":
         if effective_edge(doc, current) == "revisa":
             return _after_reviewer(doc, env, current, obs)

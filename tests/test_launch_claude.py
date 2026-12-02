@@ -10,13 +10,17 @@ code, not stubs.
 
 from __future__ import annotations
 
+import contextlib
 import datetime
 import json
+import multiprocessing
+import os
 import shlex
 import subprocess
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 import scripts.state as st
 from scripts import launch_claude, preflight
@@ -331,19 +335,42 @@ def _no_sessions() -> list[dict]:
 
 
 class _RecordingSubprocess:
-    def __init__(self, stdout: str, returncode: int = 0):
+    def __init__(self, stdout: str, returncode: int = 0, stderr: str = ""):
         self.stdout = stdout
         self.returncode = returncode
+        self.stderr = stderr
         self.calls: list[list[str]] = []
         self.kwargs: list[dict] = []
 
     def __call__(self, argv, **kwargs):
         self.calls.append(list(argv))
         self.kwargs.append(kwargs)
-        return subprocess.CompletedProcess(argv, self.returncode, stdout=self.stdout, stderr="")
+        return subprocess.CompletedProcess(argv, self.returncode, stdout=self.stdout, stderr=self.stderr)
+
+
+def _launch_with_fixture_manager(*args, list_sessions=_no_sessions, **kwargs):
+    return launch_claude.run_launch(*args, list_sessions=list_sessions, **kwargs)
 
 
 class RunLaunchTests(unittest.TestCase):
+    def test_prepared_launch_refuses_an_unavailable_manager(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            fixture = _KitFixture(Path(tmp), allowlist=["Bash(git status --short)"])
+            ready = preflight.run_preflight(fixture.state_path, 1, kit_root=fixture.kit_root,
+                                            which=_fake_which({"git"}), list_sessions=_no_sessions)
+            self.assertTrue(ready.ok, ready.reasons)
+            recorder = _RecordingSubprocess("started 182689df\n")
+
+            def offline():
+                raise preflight.common.ManagerUnavailable("fixture")
+
+            result = _launch_with_fixture_manager(fixture.state_path, 1, kit_root=fixture.kit_root,
+                                                 run_subprocess=recorder, list_sessions=offline)
+            self.assertFalse(result.ok)
+            self.assertIn("native manager unavailable", result.reasons[0])
+            self.assertEqual(recorder.calls, [])
+            self.assertEqual(st.read_state(fixture.state_path).get_assignment(1).state, "prepared")
+
     def test_preflight_failure_aborts_before_constructing_anything(self):
         """Acceptance criterion 7."""
 
@@ -356,7 +383,7 @@ class RunLaunchTests(unittest.TestCase):
                     *args, which=_fake_which({"git"}), list_sessions=_no_sessions, **kwargs
                 )
 
-            result = launch_claude.run_launch(
+            result = _launch_with_fixture_manager(
                 fixture.state_path, 1, kit_root=fixture.kit_root,
                 run_preflight=failing_preflight, run_subprocess=recorder,
             )
@@ -377,7 +404,7 @@ class RunLaunchTests(unittest.TestCase):
                     *args, which=_fake_which({"git"}), list_sessions=_no_sessions, **kwargs
                 )
 
-            result = launch_claude.run_launch(
+            result = _launch_with_fixture_manager(
                 fixture.state_path, 1, kit_root=fixture.kit_root,
                 run_preflight=ok_preflight, run_subprocess=recorder,
             )
@@ -390,13 +417,63 @@ class RunLaunchTests(unittest.TestCase):
             self.assertEqual(assignment.state, "launched")
             self.assertEqual(assignment.native.id, "182689df")
 
+    def test_launch_uses_validated_paths_for_relative_root_and_root_alias(self):
+        for spelling in ("relative", "alias"):
+            with self.subTest(spelling=spelling), tempfile.TemporaryDirectory() as tmp:
+                parent = Path(tmp).resolve()
+                kit = parent / "kit"
+                kit.mkdir()
+                fixture = _KitFixture(kit, allowlist=["Bash(git status --short)"])
+                state_path = fixture.state_path
+                if spelling == "relative":
+                    root_arg = Path("kit")
+                    state_path = state_path.relative_to(parent)
+                else:
+                    root_arg = parent / "kit-alias"
+                    root_arg.symlink_to(kit, target_is_directory=True)
+                recorder = _RecordingSubprocess("182689df\n")
+
+                def prepare(path, nn, *, kit_root):
+                    return preflight.run_preflight(
+                        path, nn, kit_root=kit_root, now=AT,
+                        which=_fake_which({"git"}), list_sessions=_no_sessions,
+                        git_status_diff=lambda target: "clean\n",
+                    )
+
+                preparation = mock.Mock(wraps=prepare)
+                with contextlib.chdir(parent):
+                    result = _launch_with_fixture_manager(
+                        state_path, 1, kit_root=root_arg, run_preflight=preparation,
+                        run_subprocess=recorder, now=lambda: AT,
+                    )
+
+                self.assertTrue(result.ok, result.reasons)
+                preparation.assert_called_once_with(fixture.state_path, 1, kit_root=kit)
+                argv, = recorder.calls
+                handoff = kit / fixture.assignment.handoff
+                receipt = kit / fixture.assignment.receipt
+                self.assertEqual(
+                    argv[-1], f"Act as node-backend. Read {fixture.profile_path} and "
+                    f"{handoff}, then execute the assignment.",
+                )
+                self.assertIn(f"Edit(/{receipt})", argv)
+                settings = json.loads(argv[argv.index("--settings") + 1])
+                command = settings["hooks"]["Stop"][0]["hooks"][0]["command"]
+                self.assertEqual(shlex.split(command), [
+                    "python3", str(kit / "scripts" / "marina" / "__main__.py"),
+                    "hook", "require-receipt", "--receipt", str(receipt), "--handoff", str(handoff),
+                ])
+                assignment = st.read_state(fixture.state_path).get_assignment(1)
+                self.assertEqual([event.to for event in assignment.events], ["reserved", "prepared", "uncertain", "launched"])
+                self.assertEqual(assignment.native.id, "182689df")
+
     def _launch_ok(self, fixture, recorder):
         def ok_preflight(*args, **kwargs):
             return preflight.run_preflight(
                 *args, which=_fake_which({"git"}), list_sessions=_no_sessions, **kwargs
             )
 
-        return launch_claude.run_launch(
+        return _launch_with_fixture_manager(
             fixture.state_path, 1, kit_root=fixture.kit_root,
             run_preflight=ok_preflight, run_subprocess=recorder,
         )
@@ -433,7 +510,7 @@ class RunLaunchTests(unittest.TestCase):
                     *args, which=_fake_which({"git"}), list_sessions=_no_sessions, **kwargs
                 )
 
-            result = launch_claude.run_launch(
+            result = _launch_with_fixture_manager(
                 fixture.state_path, 1, kit_root=fixture.kit_root,
                 run_preflight=ok_preflight, run_subprocess=recorder,
             )
@@ -451,7 +528,7 @@ class RunLaunchTests(unittest.TestCase):
                     *args, which=_fake_which({"git"}), list_sessions=_no_sessions, **kwargs
                 )
 
-            result = launch_claude.run_launch(
+            result = _launch_with_fixture_manager(
                 fixture.state_path, 1, kit_root=fixture.kit_root,
                 run_preflight=ok_preflight, run_subprocess=recorder,
             )
@@ -486,7 +563,7 @@ class RunLaunchTests(unittest.TestCase):
             handoff_path.write_text(changed, encoding="utf-8")
             recorder = _RecordingSubprocess("Started background session 182689df\n")
 
-            result = launch_claude.run_launch(
+            result = _launch_with_fixture_manager(
                 fixture.state_path, 1, kit_root=fixture.kit_root, run_subprocess=recorder,
             )
             self.assertTrue(result.ok, result.reasons)
@@ -517,7 +594,7 @@ class RunLaunchTests(unittest.TestCase):
             text = handoff_path.read_text(encoding="utf-8")
             handoff_path.write_text(text.replace("Demo objective for launch-claude tests.", ""), encoding="utf-8")
             recorder = _RecordingSubprocess("182689df\n")
-            result = launch_claude.run_launch(fixture.state_path, 1, kit_root=fixture.kit_root,
+            result = _launch_with_fixture_manager(fixture.state_path, 1, kit_root=fixture.kit_root,
                                               run_subprocess=recorder)
             self.assertFalse(result.ok)
             self.assertEqual(recorder.calls, [])
@@ -546,7 +623,7 @@ class RunLaunchTests(unittest.TestCase):
                 def forbidden_read(_path):
                     self.fail("handoff was read before the path gate")
 
-                result = launch_claude.run_launch(
+                result = _launch_with_fixture_manager(
                     fixture.state_path, 1, kit_root=fixture.kit_root,
                     read_text=forbidden_read, run_subprocess=recorder,
                 )
@@ -566,7 +643,7 @@ class RunLaunchTests(unittest.TestCase):
             fixture.task_dir.rename(moved)
             fixture.task_dir.symlink_to(moved, target_is_directory=True)
             recorder = _RecordingSubprocess("182689df\n")
-            result = launch_claude.run_launch(
+            result = _launch_with_fixture_manager(
                 fixture.state_path, 1, kit_root=fixture.kit_root, run_subprocess=recorder,
             )
             self.assertFalse(result.ok)
@@ -585,12 +662,300 @@ class RunLaunchTests(unittest.TestCase):
             wrong.write_bytes(fixture.state_path.read_bytes())
             before = wrong.read_bytes()
             recorder = _RecordingSubprocess("182689df\n")
-            result = launch_claude.run_launch(
+            result = _launch_with_fixture_manager(
                 wrong, 1, kit_root=fixture.kit_root, run_subprocess=recorder,
             )
             self.assertFalse(result.ok)
             self.assertEqual(recorder.calls, [])
             self.assertEqual(wrong.read_bytes(), before)
+
+    def test_symlinked_task_levels_are_refused_before_reading_state(self):
+        """Plan stage 3: confinement precedes `read_state`; writes are stubbed so nothing escapes."""
+
+        for level in ("project", "tasks", "task", "state"):
+            with self.subTest(level=level), tempfile.TemporaryDirectory() as tmp:
+                fixture = _KitFixture(Path(tmp), allowlist=["Bash(git status --short)"])
+                outside = Path(tmp) / "outside"
+                outside.mkdir()
+                project = fixture.kit_root / ".agent-state" / "demo-project"
+                link = {"project": project, "tasks": project / "tasks", "task": fixture.task_dir,
+                        "state": fixture.state_path}[level]
+                link.rename(outside / link.name)
+                link.symlink_to(outside / link.name)
+                recorder = _RecordingSubprocess("182689df\n")
+                preflight_calls: list = []
+                with mock.patch.object(launch_claude, "read_state", wraps=st.read_state) as reader, \
+                        mock.patch.object(launch_claude, "update_state") as writer:
+                    result = _launch_with_fixture_manager(
+                        fixture.state_path, 1, kit_root=fixture.kit_root, run_subprocess=recorder,
+                        run_preflight=lambda *a, **k: preflight_calls.append(a),
+                    )
+                self.assertFalse(result.ok)
+                self.assertIn("symlink", " ".join(result.reasons))
+                reader.assert_not_called()
+                writer.assert_not_called()
+                self.assertEqual((recorder.calls, preflight_calls), ([], []))
+
+    def test_kit_with_spaces_and_accents_launches(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            kit = Path(tmp) / "meu kit — ação"
+            kit.mkdir()
+            fixture = _KitFixture(kit, allowlist=["Bash(git status --short)"])
+            handoff = fixture.kit_root / fixture.assignment.handoff
+            handoff.write_text(handoff.read_text(encoding="utf-8").replace(f":** {kit}\n", f":** `{kit}`\n"),
+                               encoding="utf-8")
+            recorder = _RecordingSubprocess("182689df\n")
+
+            def prepare(*args, **kwargs):
+                return preflight.run_preflight(*args, which=_fake_which({"git"}), list_sessions=_no_sessions,
+                                               git_status_diff=lambda target: "clean\n", **kwargs)
+
+            result = _launch_with_fixture_manager(fixture.state_path, 1, kit_root=fixture.kit_root,
+                                              run_subprocess=recorder, run_preflight=prepare)
+            self.assertTrue(result.ok, result.reasons)
+            self.assertEqual(len(recorder.calls), 1)
+            self.assertIn(f"Edit(/{fixture.kit_root / fixture.assignment.receipt})", recorder.calls[0])
+
+
+FAKE_SECRET = "sk-FAKE-0000-not-a-real-credential"
+FAKE_PATH = "/home/fake-user/private/project"
+CONTROL = "\x1b]0;evil\x07\x1b[31m"
+FIXED_NOW = datetime.datetime(2026, 3, 4, 5, 6, 7, tzinfo=datetime.timezone.utc)
+
+
+class _RaisingSubprocess:
+    """Fake `subprocess.run` that records each call and raises `exc`."""
+
+    def __init__(self, exc: BaseException):
+        self.exc = exc
+        self.calls: list[list[str]] = []
+        self.kwargs: list[dict] = []
+
+    def __call__(self, argv, **kwargs):
+        self.calls.append(list(argv))
+        self.kwargs.append(kwargs)
+        raise self.exc
+
+
+def _exit_during_launch(state_path, kit_root):
+    def emit(*args, **kwargs):
+        os._exit(23)
+
+    _launch_with_fixture_manager(state_path, 1, kit_root=kit_root, run_subprocess=emit)
+
+
+class UncertainLaunchTests(unittest.TestCase):
+    """An attempted launch that cannot be confirmed is recorded as
+    `uncertain` (never left `prepared`, never retried), with a bounded,
+    sanitized diagnostic that never echoes stderr, stdout, argv or env."""
+
+    def _ok_preflight(self, *args, **kwargs):
+        return preflight.run_preflight(*args, which=_fake_which({"git"}), list_sessions=_no_sessions, **kwargs)
+
+    def _launch(self, fixture, fake, now=None):
+        kwargs = {"now": now} if now is not None else {}
+        return _launch_with_fixture_manager(
+            fixture.state_path, 1, kit_root=fixture.kit_root,
+            run_preflight=self._ok_preflight, run_subprocess=fake, **kwargs,
+        )
+
+    def _assert_uncertain_and_clean(self, fixture, result, fake):
+        self.assertFalse(result.ok)
+        self.assertIsNone(result.session_id)
+        self.assertEqual(len(fake.calls), 1, "exactly one emission")
+        self.assertIs(fake.kwargs[0]["stdin"], subprocess.DEVNULL)
+        assignment = st.read_state(fixture.state_path).get_assignment(1)
+        self.assertEqual(assignment.state, "uncertain")
+        self.assertEqual(assignment.native.id, "")
+        note = assignment.events[-1].note
+        self.assertEqual(assignment.events[-1].by, "launch-claude")
+        state_text = fixture.state_path.read_text(encoding="utf-8")
+        channels = [note, state_text, *result.reasons, *result.notes]
+        for channel in channels:
+            for forbidden in (FAKE_SECRET, FAKE_PATH, "\x1b", "\x07", "--allowedTools", "Act as"):
+                self.assertNotIn(forbidden, channel)
+        for reason in result.reasons:
+            self.assertLessEqual(len(reason), 300)
+        return note
+
+    def test_timeout_records_uncertain_and_retry_is_refused(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            fixture = _KitFixture(Path(tmp), allowlist=["Bash(git status --short)"])
+            exc = subprocess.TimeoutExpired(
+                cmd=["claude", "--bg", FAKE_SECRET], timeout=30,
+                output=f"partial {FAKE_SECRET}", stderr=f"{CONTROL}{FAKE_PATH}",
+            )
+            fake = _RaisingSubprocess(exc)
+            result = self._launch(fixture, fake, now=lambda: FIXED_NOW)
+            note = self._assert_uncertain_and_clean(fixture, result, fake)
+            self.assertIn("timeout", note)
+
+            retry = self._launch(fixture, fake, now=lambda: FIXED_NOW)
+            self.assertFalse(retry.ok)
+            self.assertEqual(len(fake.calls), 1, "an uncertain node is never relaunched automatically")
+            self.assertEqual(st.read_state(fixture.state_path).get_assignment(1).state, "uncertain")
+
+    def test_oserror_records_uncertain(self):
+        for exc in (
+            FileNotFoundError(2, f"No such file {FAKE_SECRET}", FAKE_PATH),
+            PermissionError(13, f"denied {CONTROL}", FAKE_PATH),
+            UnicodeDecodeError("utf-8", f"{FAKE_SECRET}".encode(), 0, 1, f"bad {FAKE_PATH}"),
+        ):
+            with self.subTest(exc=type(exc).__name__), tempfile.TemporaryDirectory() as tmp:
+                fixture = _KitFixture(Path(tmp), allowlist=["Bash(git status --short)"])
+                fake = _RaisingSubprocess(exc)
+                result = self._launch(fixture, fake, now=lambda: FIXED_NOW)
+                note = self._assert_uncertain_and_clean(fixture, result, fake)
+                self.assertIn(type(exc).__name__, note)
+
+    def test_nonzero_exit_keeps_sanitized_diagnostic(self):
+        cases = (
+            (f"{CONTROL}Error: directory {FAKE_PATH} is not trusted; token={FAKE_SECRET}\n",
+             "added directory not trusted"),
+            (f"weird failure {FAKE_SECRET} {CONTROL}{FAKE_PATH}\n" * 50, "stderr=present"),
+            ("", "stderr=empty"),
+        )
+        for stderr, expected in cases:
+            with self.subTest(expected=expected), tempfile.TemporaryDirectory() as tmp:
+                fixture = _KitFixture(Path(tmp), allowlist=["Bash(git status --short)"])
+                fake = _RecordingSubprocess(
+                    f"Started background session 182689df {FAKE_SECRET}\n", returncode=1, stderr=stderr,
+                )
+                result = self._launch(fixture, fake, now=lambda: FIXED_NOW)
+                note = self._assert_uncertain_and_clean(fixture, result, fake)
+                self.assertIn("exit=1", note)
+                self.assertIn(expected, note)
+                self.assertIn(expected, " ".join(result.reasons))
+
+    def test_intent_is_visible_before_subprocess_and_retry_does_not_emit(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            fixture = _KitFixture(Path(tmp), allowlist=["Bash(git status --short)"])
+            nested = _RecordingSubprocess("unexpected 44444444")
+            seen = []
+
+            def emit(*args, **kwargs):
+                seen.append(st.read_state(fixture.state_path).get_assignment(1).state)
+                retry = self._launch(fixture, nested)
+                seen.append(retry.ok)
+                return subprocess.CompletedProcess(args, 0, stdout="182689df", stderr="")
+
+            result = self._launch(fixture, emit)
+            self.assertTrue(result.ok, result.reasons)
+            self.assertEqual(seen, ["uncertain", False])
+            self.assertEqual(nested.calls, [])
+
+    def test_abrupt_process_exit_during_emission_leaves_intent_for_reconciliation(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            fixture = _KitFixture(Path(tmp), allowlist=["Bash(git status --short)"])
+            self._ok_preflight(fixture.state_path, 1, kit_root=fixture.kit_root)
+            context = multiprocessing.get_context("spawn")
+            child = context.Process(target=_exit_during_launch, args=(fixture.state_path, fixture.kit_root))
+            child.start()
+            try:
+                child.join(10)
+                self.assertEqual(child.exitcode, 23)
+            finally:
+                if child.is_alive():
+                    child.terminate()
+                    child.join(10)
+                child.close()
+
+            node = st.read_state(fixture.state_path).get_assignment(1)
+            self.assertEqual(node.state, "uncertain")
+            self.assertTrue(launch_claude.has_launch_intent(node))
+            fake = _RecordingSubprocess("unexpected 44444444")
+            self.assertFalse(self._launch(fixture, fake).ok)
+            self.assertEqual(fake.calls, [])
+
+    def test_claim_refuses_prepared_snapshot_taken_before_other_claim(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            fixture = _KitFixture(Path(tmp), allowlist=["Bash(git status --short)"])
+            self._ok_preflight(fixture.state_path, 1, kit_root=fixture.kit_root)
+            winner = _RecordingSubprocess("started 182689df")
+            loser = _RecordingSubprocess("unexpected 44444444")
+
+            def read_handoff(path):
+                self.assertTrue(self._launch(fixture, winner).ok)
+                return path.read_text(encoding="utf-8")
+
+            result = _launch_with_fixture_manager(fixture.state_path, 1, kit_root=fixture.kit_root,
+                                              read_text=read_handoff, run_subprocess=loser)
+            self.assertFalse(result.ok)
+            self.assertEqual(loser.calls, [])
+            self.assertEqual(len(winner.calls), 1)
+            self.assertEqual(st.read_state(fixture.state_path).get_assignment(1).native.id, "182689df")
+
+    def test_session_id_exposed_when_node_changed_during_subprocess(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            fixture = _KitFixture(Path(tmp), allowlist=["Bash(git status --short)"])
+
+            def emit(*args, **kwargs):
+                doc = st.read_state(fixture.state_path)
+                st.append_event(doc.get_assignment(1), "abandoned", by="operator")
+                st.write_state(fixture.state_path, doc)
+                return subprocess.CompletedProcess(args, 0, stdout="182689df", stderr="")
+
+            result = self._launch(fixture, emit)
+            self.assertFalse(result.ok)
+            self.assertEqual(result.session_id, "182689df")
+            node = st.read_state(fixture.state_path).get_assignment(1)
+            self.assertEqual((node.state, node.events[-1].by), ("abandoned", "operator"))
+
+    def test_captured_id_already_confirmed_in_another_project_is_not_persisted(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            fixture = _KitFixture(Path(tmp), allowlist=["Bash(git status --short)"])
+            path = fixture.kit_root / ".agent-state" / "other" / "tasks" / "demo-task" / "state.toml"
+            path.parent.mkdir(parents=True)
+            target = str(fixture.kit_root.parent / "disjoint-other-target")
+            peer = st.init_state(path, project="other", slug="demo-task", title="Peer",
+                                 kit_root=str(fixture.kit_root), targets=[target], at=AT)
+            st.write_state(path, peer)
+
+            def emit(argv, **kwargs):
+                def confirm(doc):
+                    node = st.add_assignment(doc, role="node-backend", type_="implementação", edge="inicia",
+                                             predecessor=0, targets=[target], allowlist=[], at=AT)
+                    st.append_event(node, "prepared", by="fixture", at=AT)
+                    st.append_event(node, "launched", by="fixture", at=AT)
+                    node.native.id = "182689df"
+
+                st.update_state(path, confirm)
+                return subprocess.CompletedProcess(argv, 0, "started 182689df", "")
+
+            result = self._launch(fixture, emit)
+            self.assertFalse(result.ok)
+            self.assertEqual(result.session_id, "182689df")
+            self.assertIn("already recorded", " ".join(result.reasons))
+            node = st.read_state(fixture.state_path).get_assignment(1)
+            self.assertEqual((node.state, node.native.id), ("uncertain", ""))
+
+    def test_capture_preserves_id_in_structured_result_when_publication_fails(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            fixture = _KitFixture(Path(tmp), allowlist=["Bash(git status --short)"])
+            write_state = st.write_state
+
+            def write_without_confirmation(path, doc):
+                if doc.get_assignment(1).state == "launched":
+                    raise OSError("fixture write failed")
+                write_state(path, doc)
+
+            with mock.patch.object(st, "write_state", side_effect=write_without_confirmation):
+                result = self._launch(fixture, _RecordingSubprocess("started 182689df"))
+            self.assertFalse(result.ok)
+            self.assertEqual(result.session_id, "182689df")
+            self.assertIn("state persistence failed (OSError)", " ".join(result.reasons))
+            node = st.read_state(fixture.state_path).get_assignment(1)
+            self.assertEqual((node.state, node.native.id), ("uncertain", ""))
+
+    def test_uncertain_uses_injected_clock(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            fixture = _KitFixture(Path(tmp), allowlist=["Bash(git status --short)"])
+            fake = _RecordingSubprocess("no id here\n", returncode=0)
+            result = self._launch(fixture, fake, now=lambda: FIXED_NOW)
+            note = self._assert_uncertain_and_clean(fixture, result, fake)
+            self.assertIn("exit=0", note)
+            event = st.read_state(fixture.state_path).get_assignment(1).events[-1]
+            self.assertEqual(event.at, FIXED_NOW)
 
 
 class RunLaunchForbiddenPipelineTests(unittest.TestCase):
@@ -608,7 +973,7 @@ class RunLaunchForbiddenPipelineTests(unittest.TestCase):
                     *args, which=_fake_which({"git"}), list_sessions=_no_sessions, **kwargs
                 )
 
-            result = launch_claude.run_launch(
+            result = _launch_with_fixture_manager(
                 fixture.state_path, 1, kit_root=fixture.kit_root,
                 run_preflight=ok_preflight, run_subprocess=recorder, extra_args=extra_args,
             )

@@ -27,10 +27,12 @@ import dataclasses
 import datetime
 import sys
 from pathlib import Path
+from typing import Callable
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
-from scripts import common
+from scripts import common, handoff_sync, task_paths
+from scripts.locks import atomic_write_text, run_guard
 from scripts import state as state_module
 
 ATTACH_INSTRUCTION = "claude attach {id}"
@@ -56,6 +58,57 @@ G2_TARGET_BY_CLASSIFICATION: dict[str, str] = {
 }
 
 
+class ObservationConflict(RuntimeError):
+    """The assignment or the snapshot preconditions changed during observation."""
+
+
+def _now() -> datetime.datetime:
+    return datetime.datetime.now().astimezone()
+
+
+def _launched_at(assignment: state_module.Assignment) -> datetime.datetime | None:
+    return next((e.at for e in reversed(assignment.events) if e.to == "launched"), None)
+
+
+def observed_state(
+    assignment: state_module.Assignment,
+    session: dict | None,
+    *,
+    at: datetime.datetime,
+    classification: str | None = None,
+) -> str | None:
+    """The classification this observation may record for `assignment`, or None to defer.
+
+    The one rule every caller that persists an observation uses (runner,
+    accept, status CLI, watch). Pure: reads only its arguments.
+
+    `session`, when given, is the authoritative evidence and `classification`
+    is ignored; without it, `classification` keeps the older API working.
+    Returns `"working"`, `"waiting_approval"` or `"finished"`; None for an
+    `"unknown"`/absent observation and for a `finished` that is not yet
+    evidence the turn ended: while the node is still `launched`, anything
+    but a native terminal state (`done`/`stopped`/`failed`) is finished only
+    once `LAUNCH_IDLE_GRACE` has elapsed since the `launched` event. That
+    includes a `finished` indication without a session (it may be an idle
+    end of turn) and needs a launch timestamp comparable with `at`: without
+    one, idle never proves the end. Transition legality and no-ops stay with
+    `scripts.state` and the caller.
+    """
+
+    if session is not None:
+        classification = classify_session(session)
+    if classification not in G2_TARGET_BY_CLASSIFICATION:
+        return None
+    if classification != "finished" or assignment.state != "launched":
+        return classification
+    if session is not None and session.get("state") in FINISHED_STATES:
+        return classification
+    launched_at = _launched_at(assignment)
+    if launched_at is None or launched_at.tzinfo is None or at.tzinfo is None:
+        return None
+    return classification if at - launched_at >= LAUNCH_IDLE_GRACE else None
+
+
 def record_observed_transition(
     state_path: str,
     nn: int,
@@ -63,57 +116,98 @@ def record_observed_transition(
     *,
     at: datetime.datetime | None = None,
     session: dict | None = None,
+    git_snapshot: Callable[[str], str] | None = None,
+    expected: state_module.Assignment | None = None,
+    raise_on_conflict: bool = False,
 ) -> bool:
     """Persist one observed G2 transition into `state.toml` (Finding 2).
 
-    Maps `classification` to its G2 target state and appends the event via
+    Decides through `observed_state` (with `session` as the evidence when
+    given), maps the result to its G2 target state and appends the event via
     `scripts.state.append_event`/`can_transition` — transition legality is
     never reimplemented here. Returns `True` iff a write happened.
 
-    Writes nothing (returns `False`) when: `classification` is `"unknown"`
-    or `None` (no target state — Finding 3's guard); the assignment is
-    already in the target state (a no-op is not a duplicate event); or the
-    observed transition would be illegal for the assignment's current
-    recorded state, in which case a warning is printed to stderr instead
-    of raising or corrupting `state.toml` (a defensive guard, not expected
-    to trigger in normal use — e.g. `launch-claude` was never run so the
-    assignment is still `prepared`, but the manager reports `working` for
-    an unrelated reason); or `session` shows an idle end of turn while the
-    assignment is still `launched` and `LAUNCH_IDLE_GRACE` has not elapsed
-    since the `launched` event.
+    Writes nothing (returns `False`) when: `observed_state` defers (an
+    `"unknown"`/`None` observation — Finding 3's guard — or a `finished`
+    on a still `launched` node inside `LAUNCH_IDLE_GRACE`, or without a
+    usable launch timestamp); the assignment is already in the target state
+    (a no-op is not a duplicate event); or the observed transition would be
+    illegal for the assignment's current recorded state, in which case a
+    warning is printed to stderr instead of raising or corrupting
+    `state.toml` (a defensive guard, not expected to trigger in normal use —
+    e.g. `launch-claude` was never run so the assignment is still
+    `prepared`, but the manager reports `working` for an unrelated reason).
+
+    Pass the assignment read before the manager query as `expected` to
+    discard a stale result. With `raise_on_conflict`, report a failed
+    comparison as `ObservationConflict` so polling callers can retry.
     """
 
-    target = G2_TARGET_BY_CLASSIFICATION.get(classification)
-    if target is None:
+    def conflict() -> bool:
+        if raise_on_conflict:
+            raise ObservationConflict()
         return False
 
-    doc = state_module.read_state(state_path)
-    assignment = state_module.get_assignment(doc, nn)
-
-    if assignment.state == target:
+    classification = classify_session(session) if session is not None else classification
+    if classification not in G2_TARGET_BY_CLASSIFICATION:
         return False
-
-    if not state_module.can_transition(assignment.state, target):
-        print(
-            f"warning: observed classification {classification!r} would require an illegal "
-            f"G2 transition for nn={nn} ({assignment.state} -> {target}); skipping state.toml write",
-            file=sys.stderr,
-        )
-        return False
-
-    at = at or datetime.datetime.now().astimezone()
-    if target == "finished" and assignment.state == "launched" and session is not None and is_idle_end_of_turn(session):
-        launched_at = next((e.at for e in reversed(assignment.events) if e.to == "launched"), None)
-        if launched_at is not None and at - launched_at < LAUNCH_IDLE_GRACE:
+    path = task_paths.validate_explicit_state(state_path)
+    with run_guard(path.parent):
+        doc = state_module.read_state(path)
+        assignment = doc.get_assignment(nn)
+        if expected is not None and assignment != expected:
+            return conflict()
+        managed = task_paths.STATE_DIR in path.parts
+        if session is not None and (managed or assignment.native.id) and (
+            not assignment.native.id or assignment.native.id != session.get("id")
+        ):
+            return False
+        at = at or _now()
+        observed = observed_state(assignment, session, at=at, classification=classification)
+        target = G2_TARGET_BY_CLASSIFICATION.get(observed)
+        if target is None or assignment.state == target:
+            return False
+        if not state_module.can_transition(assignment.state, target):
+            print(
+                f"warning: observed classification {observed!r} would require an illegal "
+                f"G2 transition for nn={nn} ({assignment.state} -> {target}); skipping state.toml write",
+                file=sys.stderr,
+            )
             return False
 
-    assignment.native.last_seen = classification
-    assignment.native.last_seen_at = at
-    state_module.append_event(assignment, target, by="status", at=at)
-    doc.task.updated_at = at
-    state_module.write_state(state_path, doc)
-    return True
+        snapshot_path, snapshot = None, None
+        if managed:
+            handoff_sync.validate_task_document(path, doc, path.parents[4])
+        if managed and target == "finished" and state_module.mode_for_role(assignment.role) == "writer":
+            # Lazy import: the runner uses this observer and provides the shared snapshot format.
+            from scripts.marina import envelope, runner
 
+            snapshot_path = runner.task_file(path.parent, runner.git_after_path(path.parent, nn).name)
+            if not snapshot_path.exists():
+                env = envelope.envelope_from_doc(doc)
+                snapshot = runner.git_after_text(assignment, env, git_snapshot or common.git_snapshot)
+
+        def record(fresh: state_module.StateDoc) -> bool:
+            current = fresh.get_assignment(nn)
+            if fresh.task.created_at != doc.task.created_at or current != assignment:
+                return conflict()
+            if managed:
+                handoff_sync.validate_task_document(path, fresh, path.parents[4])
+            if snapshot_path is not None:
+                if fresh.envelope != doc.envelope:
+                    return conflict()
+                checked = task_paths.validate_task_file(snapshot_path, task_dir=path.parent)
+                if not checked.exists():
+                    if snapshot is None:
+                        return conflict()
+                    atomic_write_text(checked, snapshot, within=path.parent)
+            current.native.last_seen = observed
+            current.native.last_seen_at = at
+            state_module.append_event(current, target, by="status", at=at)
+            fresh.task.updated_at = at
+            return True
+
+        return state_module.update_state(path, record)
 
 def is_idle_end_of_turn(session: dict) -> bool:
     """`blocked` or `working` with `status: idle` and no waitingFor.
@@ -267,6 +361,16 @@ def main(argv: list[str] | None = None) -> int:
         print("error: --state requires --nn (to know which assignment to persist to)", file=sys.stderr)
         return 2
 
+    expected = None
+    if args.state is not None:
+        # Plan stage 3: the same confinement as `scripts.state` before anything is read or written.
+        try:
+            path = task_paths.validate_explicit_state(args.state)
+            expected = state_module.read_state(path).get_assignment(args.nn)
+        except (state_module.StateError, task_paths.TaskPathError, OSError) as exc:
+            print(f"error: {exc}", file=sys.stderr)
+            return 2
+
     try:
         sessions = common.list_manager_sessions()
     except common.ManagerUnavailable as exc:
@@ -290,7 +394,14 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.state is not None and args.nn is not None:
         if len(matches) == 1:
-            record_observed_transition(args.state, args.nn, lines[0].classification)
+            try:
+                record_observed_transition(
+                    args.state, args.nn, lines[0].classification, at=_now(), session=matches[0], expected=expected,
+                )
+            except (state_module.StateError, task_paths.TaskPathError, handoff_sync.HandoffError,
+                    common.GitCommandFailed, OSError) as exc:
+                print(f"error: {exc}", file=sys.stderr)
+                return 2
         else:
             print(
                 f"warning: {len(matches)} sessions match nn={args.nn}; cannot unambiguously "
