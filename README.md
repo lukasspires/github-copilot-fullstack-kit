@@ -179,6 +179,8 @@ As instruções de domínio são escolhidas por responsabilidade do módulo, nã
 
 Skills são procedimentos carregados sob demanda. No Claude Code, Marina e os especialistas carregam a skill relevante automaticamente; você também pode invocá-la por `/nome-da-skill`. Carregue apenas o necessário: uma alteração só em conector não exige a skill de pipeline completo.
 
+Ao criar ou ampliar uma skill, escreva em inglês os nomes, as descrições, as instruções e as referências para o agente. Use português nos exemplos deste README e nos modelos de documentos destinados à equipe.
+
 ### Coordenação e qualidade
 
 #### `task-execution`
@@ -204,6 +206,14 @@ Skills são procedimentos carregados sob demanda. No Claude Code, Marina e os es
   ```text
   Revisar o diff atual de /abs/api contra os critérios do handoff 03. Só checks não mutantes. Receipt com verdict.
   ```
+
+#### `redmine-development-report`
+
+Prepara um roteiro de desenvolvimento em português com os MRs da entrega, comportamento alterado, evidências e pendências de QA. Em uma correção posterior, referencia o roteiro anterior e documenta o que mudou. [Skill e modelo de roteiro](.claude/skills/redmine-development-report/SKILL.md)
+
+```text
+/redmine-development-report Prepare o roteiro da correção da tarefa fictícia 420. O MR !21 ajusta o arredondamento. O MR !18 já tem roteiro. O teste unitário passou e a integração aguarda ambiente.
+```
 
 ### Implementação por tecnologia
 
@@ -233,6 +243,22 @@ Skills são procedimentos carregados sob demanda. No Claude Code, Marina e os es
   ```text
   $api-tag-implementation Implementar TAG nas operações da API, seguindo o guia vigente e preservando os endpoints atuais; conferir DTOs, handler e SyncEvent.
   ```
+
+#### `primehub-gateway-action`
+
+Orienta o cadastro, a alteração e o diagnóstico de ações do PrimeHub. Use para conferir o registro e os catálogos por ambiente ou identificar em qual camada o corpo da resposta diverge do contrato. [Skill de ações do PrimeHub](.claude/skills/primehub-gateway-action/SKILL.md)
+
+```text
+/primehub-gateway-action Revise a inclusão da ação fictícia DEMO-02. Compare os catálogos e confira por que o PrimeHub devolve HTTP 500 quando o gateway envia a tag como objeto.
+```
+
+#### `syncevent-contract-validation`
+
+Orienta a validação dos eventos de sincronização e auditoria de uma gravação. A matriz por operação relaciona itens alterados, eventos esperados, conteúdo e transação. O resultado indica o que foi verificado no produtor, na persistência e no consumidor. [Skill de validação de SyncEvent](.claude/skills/syncevent-contract-validation/SKILL.md)
+
+```text
+/syncevent-contract-validation Revise um lote fictício de quatro itens em que apenas dois mudaram. O contrato exige um evento por item alterado e nenhum se o lote for repetido sem mudanças.
+```
 
 ### Dados e ETL
 

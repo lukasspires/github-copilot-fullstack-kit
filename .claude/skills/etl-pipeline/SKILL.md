@@ -8,7 +8,7 @@ description: Design or modify multi-stage ETLs with contracts, idempotency, chec
 Use for changes to multi-stage contracts, orchestration, recovery or replay. Connector-only fixes use the matching API, file or scraping skill.
 
 - Inspect affected runtime, scheduler, source/destination schema, keys, transformations and recovery paths; reuse established patterns and evidence.
-- Consult affected items in [the pipeline checklist](templates/pipeline-checklist.md). A small correction does not mandate new checkpoints, metrics, artifacts or a complete pipeline redesign.
+- Use the [pipeline checklist](templates/pipeline-checklist.md) for the affected stages, including its field matrix when sources disagree about the mapping. Keep checkpoints, metrics and redesign work proportional to the change.
 - Preserve precision, audit, null/default and timezone semantics unless explicitly changed. For normalization of keys, investigate collisions, upsert behavior and existing historical rows before deciding whether migration/backfill is needed.
 - Involve the architect for material architecture, shared contracts, migrations/backfills. Live replay/backfill requires corresponding authorization; local implementation/testing can continue independently.
 - For new or affected recovery logic, establish idempotency, durable checkpoint ordering, partial-failure restart and bounds on memory/concurrency/retries. Add observability or run/recovery documentation where changed behavior needs it.
